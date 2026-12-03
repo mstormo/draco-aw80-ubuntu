@@ -1,0 +1,54 @@
+From d1a5f9981ac7b78db4e3b0ae15dfa80ed071ccb0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 17:12:58 +0000
+Subject: [PATCH 2/2] sunxi: draco: enable the U-Boot availability options
+
+Four things this board could not do, all of which cost a physical visit when
+they bit:
+
+- WATCHDOG_AUTOSTART: the sunxi watchdog was compiled in and never started,
+  so a hang in U-Boot proper was terminal. wdt_stop_all() has one caller in
+  the tree and it is not on this path, so it stays armed into the kernel,
+  where sunxi_wdt_probe() disarms it and systemd re-arms it.
+- BOOT_RETRY + RETRY_BOOTCMD: cli_readline() honours its timeout only until
+  the first character arrives, so a single noise byte on the permanently
+  attached serial adapter parked the board at a prompt forever.
+- BOOTCOUNT_LIMIT + BOOTCOUNT_ENV: the known-good kernel existed in
+  /boot but selecting it needed a human on the console.
+- SPL_SUNXI_EARLY_WATCHDOG: the one real outage happened in SPL.
+
+Also drops CONFIG_ENV_IS_NOWHERE, which this defconfig should never have
+carried. sunxi's env_get_location() returns ENVL_NOWHERE unconditionally when
+it is set - "NOWHERE is exclusive, no other option can be defined" - so a
+build from this file silently ignored ENV_IS_IN_MMC and could neither read
+nor save its environment, which BOOTCOUNT_ENV depends on. The working tree
+had it disabled; the checked-in defconfig did not.
+---
+ configs/draco-extlinux_defconfig | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/configs/draco-extlinux_defconfig b/configs/draco-extlinux_defconfig
+index 38ef9af9..c5cdf537 100644
+--- a/configs/draco-extlinux_defconfig
++++ b/configs/draco-extlinux_defconfig
+@@ -5,9 +5,16 @@ CONFIG_DEFAULT_DEVICE_TREE="allwinner/sun9i-a80-tronsmart-draco"
+ CONFIG_DRAM_CLK=672
+ CONFIG_SPL=y
+ CONFIG_MACH_SUN9I=y
++CONFIG_SPL_SUNXI_EARLY_WATCHDOG=y
+ CONFIG_MMC_SUNXI_SLOT_EXTRA=2
++CONFIG_BOOT_RETRY=y
++CONFIG_BOOT_RETRY_TIME=60
++CONFIG_RETRY_BOOTCMD=y
+ CONFIG_BOOTCOMMAND="setenv kernel_addr_r 0x22000000; setenv fdt_addr_r 0x23000000; setenv ramdisk_addr_r 0x25000000; setenv scriptaddr 0x24000000; if sysboot mmc 0:1 any 0x24000000 /boot/extlinux/extlinux.conf; then echo; fi; if sysboot mmc 1:1 any 0x24000000 /boot/extlinux/extlinux.conf; then echo; fi; echo no extlinux found - falling back to fixed images; if ext4load mmc 0:1 0x22000000 /boot/uImage; then ext4load mmc 0:1 0x23000000 /boot/sun9i-a80-tronsmart-draco.dtb; setenv bootargs console=ttyS0,115200n8 earlycon rootfstype=ext4 rootwait rw root=/dev/mmcblk0p1; else ext4load mmc 1:1 0x22000000 /boot/uImage; ext4load mmc 1:1 0x23000000 /boot/sun9i-a80-tronsmart-draco.dtb; setenv bootargs console=ttyS0,115200n8 earlycon rootfstype=ext4 rootwait rw root=/dev/mmcblk1p1; fi; bootm 0x22000000 - 0x23000000"
+-CONFIG_ENV_IS_NOWHERE=y
++CONFIG_CMD_WDT=y
+ # CONFIG_ENV_IS_IN_FAT is not set
+ CONFIG_ENV_IS_IN_MMC=y
++CONFIG_BOOTCOUNT_LIMIT=y
++CONFIG_BOOTCOUNT_ENV=y
+ CONFIG_SYS_I2C_SUN8I_RSB=y
++CONFIG_WATCHDOG_AUTOSTART=y
+-- 
+2.53.0
+

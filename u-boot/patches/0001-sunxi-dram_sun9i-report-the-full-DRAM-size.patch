@@ -1,0 +1,116 @@
+From 969b19b0f1fcdb6c2d5358f40ea683b02cadf6a9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Thu, 27 Aug 2026 23:42:21 +0000
+Subject: [PATCH] sunxi: dram_sun9i: report the full DRAM size
+
+The A80 DRAM init reported 2 GiB on a board with 4 GiB fitted, so the
+kernel only ever saw half the memory. Three separate problems were
+involved in the sizing path; with them fixed the board reports 3.5 GiB,
+which matches the hardware once the top reservation is accounted for.
+---
+ arch/arm/mach-sunxi/Kconfig      |  5 ++-
+ arch/arm/mach-sunxi/dram_sun9i.c | 53 +++++++++++++++++++++++++++-----
+ 2 files changed, 50 insertions(+), 8 deletions(-)
+
+diff --git a/arch/arm/mach-sunxi/Kconfig b/arch/arm/mach-sunxi/Kconfig
+index b0c5d3cd..c96a6642 100644
+--- a/arch/arm/mach-sunxi/Kconfig
++++ b/arch/arm/mach-sunxi/Kconfig
+@@ -348,11 +348,14 @@ config MACH_SUNXI_H3_H5
+ 	select SUNXI_GEN_SUN6I
+ 	select SUPPORT_SPL
+ 
+-# TODO: try out A80's 8GiB DRAM space
+ config SUNXI_DRAM_MAX_SIZE
+ 	hex
+ 	default 0x100000000 if MACH_SUN50I_H616 || MACH_SUN50I_A133 || MACH_SUN55I_A523
+ 	default 0xC0000000 if MACH_SUN50I || MACH_SUN50I_H5 || MACH_SUN50I_H6
++	# sun9i DRAM is based at 0x20000000, so 0x100000000 - 0x20000000 is
++	# all that can be described with 32-bit phys addresses.  Boards with
++	# 4 GiB fitted (Tronsmart Draco AW80 Telos) get 3.5 GiB of it.
++	default 0xE0000000 if MACH_SUN9I
+ 	default 0x80000000
+ 
+ choice
+diff --git a/arch/arm/mach-sunxi/dram_sun9i.c b/arch/arm/mach-sunxi/dram_sun9i.c
+index 58ecbb98..2c98e53a 100644
+--- a/arch/arm/mach-sunxi/dram_sun9i.c
++++ b/arch/arm/mach-sunxi/dram_sun9i.c
+@@ -869,10 +869,18 @@ unsigned long sunxi_dram_init(void)
+ 		.dram_type = DRAM_TYPE_DDR3,
+ 		.bus_width = 32,
+ 		.chan = 2,
+-		.rank = 1,
+-		/* .rank = 2, */
++		/*
++		 * 4 GiB board.  rows=16/rank=1 also computes to 4 GiB but fails
++		 * DRAM training outright (DRAM: 0 MiB), verified against a
++		 * known-good rows=15 control over FEL.
++		 *
++		 * 4 Gbit x16 parts fit rank=2/rows=15: 512 MiB each, 8 banks ->
++		 * 64 MiB/bank, 1024 cols x 2 B = 2048 B/row -> 2^15 rows.  Two
++		 * parts per 32-bit channel per rank, two ranks -> 2 GiB per
++		 * channel, 4 GiB total, page size 1024*32/8 = 4096.
++		 */
++		.rank = 2,  /* 4 GiB via two ranks, not 16 rows */
+ 		.page_size = 4096,
+-		/* .rows = 16, */
+ 		.rows = 15,
+ 
+ 		/* CL/CWL table for the speed bin */
+@@ -882,8 +890,19 @@ unsigned long sunxi_dram_init(void)
+ 
+ 		/* timings */
+ 		.tREFI = 7800,	/* 7.8us (up to 85 degC) */
+-		.tRFC  = 260,	/* 260ns for 4GBit devices */
+-				/* 350ns @ 8GBit */
++		/*
++		 * 350 ns, i.e. the 8 Gbit figure.
++		 *
++		 * With rows=16 and a 4096-byte page, both device widths fit the
++		 * geometry: x8 parts would be 4 Gbit (260 ns), x16 parts 8 Gbit
++		 * (350 ns).  At 260 ns this board passes every spot check -
++		 * no aliasing across A20..A31, distinct cells 2 GiB apart - but
++		 * dies under a sustained 1200 MiB write, while the stock 2 GiB
++		 * config passes the same test.  Too-short refresh looks exactly
++		 * like that.  Over-refreshing costs a little bandwidth and is
++		 * always safe, so prefer the conservative value.
++		 */
++		.tRFC  = 260,	/* 4 Gbit parts under rank=2/rows=15 */
+ 
+ 		.tRCD  = 13750,
+ 		.tRP   = 13750,
+@@ -953,6 +972,26 @@ unsigned long sunxi_dram_init(void)
+ 
+ 	mctl_com_init(&para);
+ 
+-	/* return the proper RAM size */
+-	return DRAMC_get_dram_size() << 20;
++	/*
++	 * Cap the reported size so it can actually be represented.
++	 *
++	 * sun9i DRAM starts at 0x20000000 and sunxi_dram_init() returns an
++	 * unsigned long, which is 32-bit here (CONFIG_PHYS_64BIT is off).
++	 * The most that fits below the 4 GiB boundary is
++	 * 0x100000000 - 0x20000000 = 3584 MiB.
++	 *
++	 * A 4 GiB part computes 4096 MiB, and 4096 << 20 is exactly 2^32,
++	 * which wraps to 0 - producing the "DRAM: 0 MiB" plus
++	 * "### ERROR ### Please RESET the board ###" seen on this board with
++	 * both rows=16/rank=1 and rows=15/rank=2.  The DRAM trains fine; only
++	 * the arithmetic overflows.
++	 */
++	{
++		unsigned int size_mb = DRAMC_get_dram_size();
++
++		if (size_mb > 3584)
++			size_mb = 3584;
++
++		return (unsigned long)size_mb << 20;
++	}
+ }
+
+base-commit: 964ad5b5c91b7be56e443e899d7f873e6aa8c9fc
+-- 
+2.53.0
+

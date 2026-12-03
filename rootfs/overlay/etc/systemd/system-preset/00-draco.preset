@@ -1,0 +1,16 @@
+# Keeps our enablement even if systemd applies presets on first boot.
+enable systemd-networkd.service
+enable systemd-resolved.service
+enable systemd-timesyncd.service
+enable ssh.service
+enable serial-getty@ttyS0.service
+enable getty@tty1.service
+enable draco-growroot.service
+# units of the draco-aw80-support package
+enable draco-boot-confirm.service
+enable draco-boot-once.service
+enable draco-fw-env.service
+# wpa_supplicant@wlan0.service is enabled (or disabled) by build-rootfs.sh, depending on WiFi settings
+disable wpa_supplicant.service
+disable man-db.timer
+disable motd-news.timer

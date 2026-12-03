@@ -1,0 +1,30 @@
+# Ubuntu 26.04 (resolute) packages needed by kernel/build.sh, kernel/build-meta.sh and
+# kernel/latest-tag.sh, on an amd64 host or in an ubuntu:26.04 container.
+#   apt-get install -y --no-install-recommends $(grep -v '^#' kernel/deps.txt)
+bc
+binutils-arm-linux-gnueabihf
+bison
+build-essential
+ca-certificates
+cpio
+curl
+debhelper
+dpkg-dev
+dwarves
+fakeroot
+flex
+gcc-arm-linux-gnueabihf
+git
+gzip
+kmod
+libc6-dev-armhf-cross
+libdw-dev
+libelf-dev
+libssl-dev
+openssl
+perl
+python3
+python3-lxml
+rsync
+xz-utils
+zstd

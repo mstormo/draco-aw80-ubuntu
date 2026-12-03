@@ -1,0 +1,58 @@
+From 1b42282b0e9d25190b1dfca62a6ed537fad8f60c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 16:22:04 +0000
+Subject: [PATCH 29/33] ARM: dts: sun9i: pin the Draco HDMI audio slot width to
+ 32 bits
+
+dw_hdmi_i2s_hw_params() writes HDMI_AUD_INPUTCLKFS_64FS unconditionally, so
+the transmitter always expects its audio reference at 64 fs and ignores what
+mclk-fs asked for. sun4i-i2s otherwise derives the slot width from the sample
+format, so S16_LE produces a bit clock of 2 x 16 x fs = 32 fs - half of what
+the transmitter is counting - and 16-bit playback is silent while 24-bit
+works.
+
+Pinning the slots makes the bit clock 64 fs for every format. Confirmed by
+the transmitter's automatic CTS counter, which reads 308880 with a 32 fs bit
+clock and 148500, the correct value for 1080p60, with 64 fs.
+---
+ .../dts/allwinner/sun9i-a80-tronsmart-draco.dts | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/boot/dts/allwinner/sun9i-a80-tronsmart-draco.dts b/arch/arm/boot/dts/allwinner/sun9i-a80-tronsmart-draco.dts
+index 86fec93a7..eadc27741 100644
+--- a/arch/arm/boot/dts/allwinner/sun9i-a80-tronsmart-draco.dts
++++ b/arch/arm/boot/dts/allwinner/sun9i-a80-tronsmart-draco.dts
+@@ -55,9 +55,9 @@ simple-audio-card,codec {
+ 	};
+ 
+ 	/*
+-	 * HDMI audio.  mclk-fs = 128 is the vendor's over_sample_rate; no
+-	 * master is named, so simple-card leaves the I2S as bitclock and
+-	 * frame master, which is what feeds the controller's I2S input.
++	 * HDMI audio.  No master is named, so simple-card leaves the I2S as
++	 * bitclock and frame master, which is what feeds the transmitter's
++	 * I2S input.  The slot width is pinned on the cpu node - see there.
+ 	 */
+ 	sound-hdmi {
+ 		compatible = "simple-audio-card";
+@@ -67,6 +67,17 @@ sound-hdmi {
+ 
+ 		simple-audio-card,cpu {
+ 			sound-dai = <&i2s1>;
++			/*
++			 * dw_hdmi_i2s_hw_params() hardcodes
++			 * HDMI_AUD_INPUTCLKFS_64FS, so the transmitter always
++			 * expects its reference at 64 fs and ignores mclk-fs.
++			 * sun4i-i2s otherwise takes the slot width from the
++			 * sample format, and S16_LE would give 2 x 16 x fs =
++			 * 32 fs - half of what the transmitter is counting -
++			 * so pin the slots and 16-bit playback stays silent.
++			 */
++			dai-tdm-slot-num = <2>;
++			dai-tdm-slot-width = <32>;
+ 		};
+ 
+ 		simple-audio-card,codec {
+-- 
+2.56.0
+

@@ -1,0 +1,17 @@
+// Unattended upgrades for the Tronsmart Draco AW80 (package draco-aw80-support).
+// Installs Ubuntu security updates and everything from the Draco APT repository (kernels, boot
+// integration, U-Boot) every night and reboots at 04:00 only when an update needs it. A new
+// kernel then boots on trial; if it is not healthy, U-Boot falls back to the known-good kernel.
+//
+// To change this, do not edit here: add /etc/apt/apt.conf.d/99draco-local, e.g.
+//   APT::Periodic::Unattended-Upgrade "0";            (no automatic installs at all)
+//   Unattended-Upgrade::Automatic-Reboot "false";     (install, but never reboot automatically)
+Unattended-Upgrade::Origins-Pattern {
+	"origin=Ubuntu,archive=${distro_codename}-security,label=Ubuntu";
+	// The Draco flat repository: Release has Origin and Label, but no Suite/Codename.
+	"origin=draco-aw80-ubuntu,label=draco-aw80-ubuntu";
+};
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";

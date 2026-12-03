@@ -1,0 +1,16 @@
+[Unit]
+Description=Draco: record what this boot is (kernel, menu default, boot counter) for draco-boot-confirm
+# Early, before anything (a kernel install, a menu rewrite) can change the menus or the counter.
+DefaultDependencies=no
+After=local-fs.target draco-fw-env.service
+Wants=draco-fw-env.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/draco-aw80/boot-confirm --snapshot
+
+[Install]
+WantedBy=sysinit.target

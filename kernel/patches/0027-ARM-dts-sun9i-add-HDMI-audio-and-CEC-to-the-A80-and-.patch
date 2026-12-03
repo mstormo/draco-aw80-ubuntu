@@ -1,0 +1,120 @@
+From ce0ef7457c1ad21ef638e4e84a81581b744371f2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 15:34:35 +0000
+Subject: [PATCH 27/33] ARM: dts: sun9i: add HDMI audio and CEC to the A80 and
+ the Draco
+
+The HDMI transmitter has an I2S input and a CEC block - CONFIG0_ID reads
+0xbf, so bits 4 and 1 are both set - and no audio DMA of its own, since
+CONFIG3_ID reads 0x00. So audio has to come from DAUDIO1, which nothing
+had ever pointed a node at even though the CCU has carried CLK_I2S1,
+CLK_BUS_I2S1 and RST_BUS_I2S1 all along. The interrupt is the one the BSP
+lists for DAUDIO_1, from the same table that gave S/PDIF its 12.
+
+The transmitter becomes a codec DAI, and the board links the two with a
+simple-audio-card at the vendor's 128fs oversampling ratio.
+
+CEC needs no DT change beyond what is already there: hdmi_pins claims
+PH19, PH20 and PH21 for function "hdmi", and PH21 is the CEC line.
+
+Tested on a Tronsmart Draco AW80 Telos. The card registers and plays; the
+CEC adapter claims logical address 4, and the TV answers
+GIVE_DEVICE_POWER_STATUS, which settles that PH21 really does reach
+connector pin 13.
+---
+ .../allwinner/sun9i-a80-tronsmart-draco.dts   | 24 +++++++++++++++
+ arch/arm/boot/dts/allwinner/sun9i-a80.dtsi    | 29 +++++++++++++++++++
+ 2 files changed, 53 insertions(+)
+
+diff --git a/arch/arm/boot/dts/allwinner/sun9i-a80-tronsmart-draco.dts b/arch/arm/boot/dts/allwinner/sun9i-a80-tronsmart-draco.dts
+index 7203abbcb..86fec93a7 100644
+--- a/arch/arm/boot/dts/allwinner/sun9i-a80-tronsmart-draco.dts
++++ b/arch/arm/boot/dts/allwinner/sun9i-a80-tronsmart-draco.dts
+@@ -54,6 +54,26 @@ simple-audio-card,codec {
+ 		};
+ 	};
+ 
++	/*
++	 * HDMI audio.  mclk-fs = 128 is the vendor's over_sample_rate; no
++	 * master is named, so simple-card leaves the I2S as bitclock and
++	 * frame master, which is what feeds the controller's I2S input.
++	 */
++	sound-hdmi {
++		compatible = "simple-audio-card";
++		simple-audio-card,name = "Draco HDMI";
++		simple-audio-card,format = "i2s";
++		simple-audio-card,mclk-fs = <128>;
++
++		simple-audio-card,cpu {
++			sound-dai = <&i2s1>;
++		};
++
++		simple-audio-card,codec {
++			sound-dai = <&hdmi>;
++		};
++	};
++
+ 	reserved-memory {
+ 		/* must match the root node, which is <2>/<2> on sun9i */
+ 		#address-cells = <2>;
+@@ -724,6 +744,10 @@ &de {
+ 	status = "okay";
+ };
+ 
++&i2s1 {
++	status = "okay";
++};
++
+ &hdmi {
+ 	/*
+ 	 * First attempt drove this with sun4i_hdmi, on the strength of the
+diff --git a/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi b/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi
+index 18ed40962..f08b32a36 100644
+--- a/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi
++++ b/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi
+@@ -1103,6 +1103,7 @@ tcon1_out_hdmi: endpoint {
+ 		 * PHY's and HDMI1 the controller's, split exactly as on the A83T.
+ 		 */
+ 		hdmi: hdmi@3d00000 {
++			#sound-dai-cells = <0>;
+ 			compatible = "allwinner,sun8i-a83t-dw-hdmi";
+ 			reg = <0x03d00000 0x10000>;
+ 			reg-io-width = <1>;
+@@ -1290,6 +1291,34 @@ uart4_pins: uart4-pins {
+ 			};
+ 		};
+ 
++		/*
++		 * DAUDIO1.  The HDMI controller has no audio DMA of its own -
++		 * CONFIG3_ID reads 0x00, so neither AHBAUDDMA nor GPAUD, only the
++		 * I2S input that CONFIG0_ID bit 4 reports.  The vendor feeds that
++		 * input from this block and nothing else: sunxi-hdmiaudio.c on
++		 * sun9i uses SUNXI_I2S1BASE = 0x06002400 with DRQ 4, and writes no
++		 * routing register anywhere, so the link is internal and fixed.
++		 *
++		 * The register file is the A83T's, but the block is transmit only -
++		 * sun9i is the one SoC for which the BSP does not define
++		 * DRQSRC_DAUDIO_1_RX - so it needs its own variant in sun4i-i2s.
++		 *
++		 * DAUDIO0 at 0x06002000 is left out: it exists, but nothing on this
++		 * board is known to be wired to it.
++		 */
++		i2s1: i2s@6002400 {
++			#sound-dai-cells = <0>;
++			compatible = "allwinner,sun9i-a80-i2s";
++			reg = <0x06002400 0x400>;
++			interrupts = <GIC_SPI 14 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ccu CLK_BUS_I2S1>, <&ccu CLK_I2S1>;
++			clock-names = "apb", "mod";
++			resets = <&ccu RST_BUS_I2S1>;
++			dmas = <&dma 4>;
++			dma-names = "tx";
++			status = "disabled";
++		};
++
+ 		spdif: spdif@6001000 {
+ 			#sound-dai-cells = <0>;
+ 			compatible = "allwinner,sun9i-a80-spdif";
+-- 
+2.56.0
+

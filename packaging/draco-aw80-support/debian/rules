@@ -1,0 +1,30 @@
+#!/usr/bin/make -f
+# The APT signing keyring is not part of the source tree. CI provides it as apt/draco-aw80.gpg
+# (binary) or apt/draco-aw80.asc (armored) at the top of the repository, or DRACO_APT_KEYRING
+# points at one of them. Without a keyring the APT source is shipped disabled (Enabled: no).
+
+PKG := draco-aw80-support
+DEST := debian/$(PKG)
+KEYRING_SRC := $(firstword $(wildcard $(DRACO_APT_KEYRING) ../../apt/draco-aw80.gpg ../../apt/draco-aw80.asc))
+
+%:
+	dh $@
+
+override_dh_installsystemd:
+	dh_installsystemd --no-start --no-stop-on-upgrade
+
+execute_after_dh_install:
+	install -d $(DEST)/etc/apt/sources.list.d $(DEST)/usr/share/keyrings
+ifneq ($(KEYRING_SRC),)
+	case "$(KEYRING_SRC)" in \
+	*.asc) gpg --batch --no-default-keyring --dearmor < "$(KEYRING_SRC)" > $(DEST)/usr/share/keyrings/draco-aw80.gpg ;; \
+	*) install -m 0644 "$(KEYRING_SRC)" $(DEST)/usr/share/keyrings/draco-aw80.gpg ;; \
+	esac
+	chmod 0644 $(DEST)/usr/share/keyrings/draco-aw80.gpg
+	install -m 0644 apt/draco-aw80.sources $(DEST)/etc/apt/sources.list.d/draco-aw80.sources
+else
+	@echo "WARNING: no APT keyring (apt/draco-aw80.gpg); shipping the APT source disabled" >&2
+	{ echo "# Disabled: this build had no signing keyring (/usr/share/keyrings/draco-aw80.gpg)."; \
+	  echo "Enabled: no"; cat apt/draco-aw80.sources; } > $(DEST)/etc/apt/sources.list.d/draco-aw80.sources
+	chmod 0644 $(DEST)/etc/apt/sources.list.d/draco-aw80.sources
+endif

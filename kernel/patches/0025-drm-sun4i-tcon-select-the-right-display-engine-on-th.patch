@@ -1,0 +1,56 @@
+From 7c88737ccad11ebac142bba71c6b2f38cff561ff Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 14:18:07 +0000
+Subject: [PATCH 25/33] drm/sun4i: tcon: select the right display engine on the
+ A80
+
+TCON1_CTL bits 1:0 are TCON1_Src_Sel - 00: DE 0, 01: DE 1, 1x: blue - and
+they come out of reset selecting DE 0. mainline already has the mechanism,
+needs_de_be_mux, but sets it only for sun6i_a31_quirks and
+sun6i_a31s_quirks.
+
+The A80 has three display engines and two TCONs and needs it at least as
+much. Its HDMI pipeline is be1 -> drc1 -> tcon1, i.e. DE 1, so without this
+the TCON faithfully scans out a display engine nobody is driving, and the
+screen is noise no matter how correct everything upstream is.
+
+Confirmed against the board's own sys_config, recovered from the vendor
+LiveSuit image: hdmi_channel = 1, screen1_output_type = 3 (HDMI),
+screen1_output_mode = 10 (1080p60).
+---
+ drivers/gpu/drm/sun4i/sun4i_tcon.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.c b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+index 67047e3b6..e0ccc5bef 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -1527,15 +1527,25 @@ static const struct sun4i_tcon_quirks sun8i_v3s_quirks = {
+ 	.dclk_min_div		= 1,
+ };
+ 
++/*
++ * The A80 has three display engines and two TCONs, so like the A31 it
++ * needs to be told which engine feeds which TCON. TCON1_CTL bits 1:0 are
++ * TCON1_Src_Sel - 00: DE 0, 01: DE 1, 1x: blue - and they come out of
++ * reset selecting DE 0. The HDMI pipeline on this SoC is
++ * be1 -> drc1 -> tcon1, i.e. DE 1, so without this the TCON scans out a
++ * display engine nobody is driving and the screen is noise.
++ */
+ static const struct sun4i_tcon_quirks sun9i_a80_tcon_lcd_quirks = {
+ 	.has_channel_0		= true,
+ 	.needs_edp_reset	= true,
++	.needs_de_be_mux	= true,
+ 	.dclk_min_div		= 1,
+ };
+ 
+ static const struct sun4i_tcon_quirks sun9i_a80_tcon_tv_quirks = {
+ 	.has_channel_1	= true,
+ 	.needs_edp_reset = true,
++	.needs_de_be_mux = true,
+ };
+ 
+ static const struct sun4i_tcon_quirks sun20i_d1_lcd_quirks = {
+-- 
+2.56.0
+

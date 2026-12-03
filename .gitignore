@@ -1,0 +1,16 @@
+# build outputs
+/build/
+*.deb
+*.img
+*.img.zst
+*.buildinfo
+*.changes
+__pycache__/
+*.pyc
+# never commit vendor blobs or secrets
+/firmware/blobs/
+*.hcd
+fw_bcm*.bin
+nvram*.txt
+secrets/
+*.key

@@ -1,0 +1,5 @@
+[Match]
+Driver=st_gmac dwmac-sunxi sun7i-dwmac
+
+[Link]
+Name=eth0

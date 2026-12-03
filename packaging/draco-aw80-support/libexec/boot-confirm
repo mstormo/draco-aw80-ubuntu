@@ -1,0 +1,314 @@
+#!/bin/bash
+# boot-confirm - confirm a healthy boot, or get a trial kernel that never becomes healthy off the
+# default.
+#
+# Usage: boot-confirm [--root DIR] [--no-wait]
+#        boot-confirm [--root DIR] --snapshot
+#
+# --snapshot (draco-boot-snapshot.service, early at boot) records what this boot is in
+# /run/draco-aw80/boot-snapshot: the running kernel, the main menu's default, whether each is a
+# confirmed kernel (release AND files, see draco-update-boot), and whether the U-Boot counter is
+# armed. Without a snapshot for the running kernel, it is taken when this runs.
+#   TRIAL boot:    running == menu default, and running not confirmed (the counter state does not
+#                  matter: an unreadable environment must not hide a trial).
+#   FALLBACK boot: counter armed, running != menu default, menu default not confirmed: U-Boot gave
+#                  up on that kernel, which is recorded as failed once this boot is healthy.
+#
+# Health means "no regression against the known-good kernel". /var/lib/draco-aw80/baseline records,
+# at the last confirmation, the failed systemd units and whether a default route existed. It polls
+# every DRACO_CONFIRM_POLL seconds until:
+#   - uptime >= DRACO_CONFIRM_MIN_UPTIME (60 s), multi-user.target active, systemd not "starting"
+#   - trial boots only: no failed unit that is not in the baseline (DRACO_CONFIRM_ALLOW_DEGRADED=yes
+#     ignores failed units)
+#   - a default route, if DRACO_CONFIRM_REQUIRE_NETWORK is yes, or auto (the default) and the
+#     baseline had one
+# Without a baseline (first confirmation) the baseline is taken as "no failed units, a default route".
+# Healthy: under the one draco-aw80 lock, record a failed trial (FALLBACK boot), record the running
+# kernel as confirmed (with its file hashes) and known-good with a new baseline, then run
+# draco-update-boot, which points the menus at the known-good kernel BEFORE it disarms the counter.
+# Not healthy within DRACO_CONFIRM_TIMEOUT seconds (300; monotonic, from /proc/uptime), on a TRIAL
+# boot:
+#   - counter armed: reboot, so U-Boot counts the failure (after bootlimit: extlinux-fallback.conf)
+#   - counter not armed or environment unreadable ("menu fallback"): record the trial as failed,
+#     let draco-update-boot point the main menu at the known-good kernel, then reboot.
+# Anything else - known-good or fallback kernel, a "draco.once" test boot - is never rebooted.
+# --no-wait skips the health check (confirm now).
+set -euo pipefail
+
+PROG=draco-boot-confirm
+NO_DEFAULT_ENV=/nonexistent/draco-aw80-no-default-env
+SYSROOT=
+WAIT=1
+SNAPSHOT_ONLY=0
+
+log() { echo "$PROG: $*" >&2; }
+crit() { echo "<2>$PROG: $*" >&2; }   # journald priority "crit"
+die() { echo "<3>$PROG: error: $*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--root) SYSROOT=${2:?}; shift 2 ;;
+	--no-wait) WAIT=0; shift ;;
+	--snapshot) SNAPSHOT_ONLY=1; shift ;;
+	-h|--help) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) die "unknown argument: $1" ;;
+	esac
+done
+[ -z "$SYSROOT" ] || SYSROOT=$(cd "$SYSROOT" && pwd)
+
+STATE=$SYSROOT/var/lib/draco-aw80
+BASELINE=$STATE/baseline
+FW_ENV_CONFIG=$SYSROOT/etc/fw_env.config
+SNAPSHOT=$SYSROOT/run/draco-aw80/boot-snapshot
+CMDLINE_FILE=${DRACO_PROC_CMDLINE:-/proc/cmdline}
+UPTIME_FILE=${DRACO_PROC_UPTIME:-/proc/uptime}
+UPDATE_BOOT=${DRACO_UPDATE_BOOT:-/usr/sbin/draco-update-boot}
+ROOTARG=()
+[ -z "$SYSROOT" ] || ROOTARG=(--root "$SYSROOT")
+
+DRACO_CONFIRM_TIMEOUT=300
+DRACO_CONFIRM_MIN_UPTIME=60
+DRACO_CONFIRM_POLL=10
+DRACO_CONFIRM_REQUIRE_NETWORK=auto
+DRACO_CONFIRM_ALLOW_DEGRADED=no
+if [ -r "$SYSROOT/etc/default/draco-aw80" ]; then
+	# shellcheck disable=SC1091
+	. "$SYSROOT/etc/default/draco-aw80"
+fi
+is_yes() { case $1 in yes|1|true|on) return 0 ;; *) return 1 ;; esac; }
+
+RUNNING=${DRACO_RUNNING_KERNEL:-$(uname -r)}
+
+# Monotonic seconds since boot (CLOCK_BOOTTIME); unaffected by wall-clock steps.
+uptime_s() { local u; u=$(cut -d. -f1 "$UPTIME_FILE" 2>/dev/null || true); echo "${u:-0}"; }
+
+# ---- U-Boot env ----
+fw_env() { # print the env if it is valid, else fail
+	[ -r "$FW_ENV_CONFIG" ] && command -v fw_printenv >/dev/null || return 1
+	local out
+	out=$(fw_printenv -c "$FW_ENV_CONFIG" -f "$NO_DEFAULT_ENV" 2>&1) || return 1
+	! printf '%s\n' "$out" | grep -q 'Cannot read environment' || return 1
+	printf '%s\n' "$out"
+}
+fw_var() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }
+
+menu_default() {
+	awk '/^default /{d=$2} /^label /{l=$2} /^[[:space:]]+linux /{if (l==d) {sub(".*/vmlinuz-","",$2); print $2; exit}}' "$1" 2>/dev/null || true
+}
+confirmed01() { [ -n "$1" ] && "$UPDATE_BOOT" "${ROOTARG[@]}" --query-confirmed "$1" 2>/dev/null && echo 1 || echo 0; }
+
+# ---- what this boot is ----
+take_snapshot() {
+	local md armed env
+	md=$(menu_default "$SYSROOT/boot/extlinux/extlinux.conf")
+	armed=unknown
+	if env=$(fw_env); then
+		if [ "$(fw_var "$env" upgrade_available)" = 1 ]; then armed=1; else armed=0; fi
+	fi
+	# running_hash: the files of the running release as they are now, early at boot: what U-Boot
+	# loaded (unless they were replaced between U-Boot and this point, see the README).
+	printf 'running=%s\nmenu_default=%s\nmenu_default_confirmed=%s\nrunning_confirmed=%s\narmed=%s\nrunning_hash=%s\n' \
+		"$RUNNING" "$md" "$(confirmed01 "$md")" "$(confirmed01 "$RUNNING")" "$armed" \
+		"$("$UPDATE_BOOT" "${ROOTARG[@]}" --print-hash "$RUNNING" 2>/dev/null || true)"
+}
+if [ "$SNAPSHOT_ONLY" -eq 1 ]; then
+	mkdir -p "$(dirname "$SNAPSHOT")"
+	take_snapshot > "$SNAPSHOT.tmp" && mv -f "$SNAPSHOT.tmp" "$SNAPSHOT"
+	log "boot snapshot: $(tr '\n' ' ' < "$SNAPSHOT")"
+	exit 0
+fi
+
+if [ -r "$CMDLINE_FILE" ] && grep -qw 'draco.once' "$CMDLINE_FILE"; then
+	log "test boot (draco.once): $RUNNING is not recorded and never rebooted"
+	exit 0
+fi
+
+if [ -r "$SNAPSHOT" ] && [ "$(sed -n 's/^running=//p' "$SNAPSHOT")" = "$RUNNING" ]; then
+	SNAP=$(cat "$SNAPSHOT")
+else
+	SNAP=$(take_snapshot)
+fi
+snap() { printf '%s\n' "$SNAP" | sed -n "s/^$1=//p" | head -n 1; }
+MENU_DEFAULT_AT_BOOT=$(snap menu_default)
+ARMED_AT_BOOT=$(snap armed)
+IS_TRIAL=0
+FALLBACK_FROM=
+if [ -n "$MENU_DEFAULT_AT_BOOT" ] && [ "$RUNNING" = "$MENU_DEFAULT_AT_BOOT" ] && [ "$(snap running_confirmed)" = 0 ]; then
+	IS_TRIAL=1
+	log "trial boot of $RUNNING: confirming when healthy, getting it off the default if not healthy within ${DRACO_CONFIRM_TIMEOUT}s"
+elif [ "$ARMED_AT_BOOT" = 1 ] && [ -n "$MENU_DEFAULT_AT_BOOT" ] && [ "$RUNNING" != "$MENU_DEFAULT_AT_BOOT" ] &&
+	[ "$(snap menu_default_confirmed)" = 0 ]; then
+	FALLBACK_FROM=$MENU_DEFAULT_AT_BOOT
+	log "U-Boot fell back from $FALLBACK_FROM to $RUNNING"
+elif [ "$ARMED_AT_BOOT" = 1 ]; then
+	log "the counter is armed, but this boot of $RUNNING is neither a trial nor a fallback (interrupted update?)"
+fi
+
+# ---- baseline ----
+current_failed() { systemctl --failed --plain --no-legend 2>/dev/null | awk 'NF {print $1}' | sort -u; }
+current_route() {
+	if [ -n "$(ip route show default 2>/dev/null)" ] || [ -n "$(ip -6 route show default 2>/dev/null)" ]; then
+		echo yes
+	else
+		echo no
+	fi
+}
+if [ -r "$BASELINE" ]; then
+	BASE_FAILED=$(sed -n 's/^failed //p' "$BASELINE" | sort -u)
+	BASE_ROUTE=$(sed -n 's/^route //p' "$BASELINE" | head -n 1)
+	BASE_DESC="baseline of $(sed -n 's/^kernel //p' "$BASELINE" | head -n 1)"
+else
+	BASE_FAILED=
+	BASE_ROUTE=yes
+	BASE_DESC="no baseline yet: expecting no failed units and a default route"
+fi
+case $DRACO_CONFIRM_REQUIRE_NETWORK in
+yes|1|true|on) NEED_ROUTE=yes ;;
+no|0|false|off) NEED_ROUTE=no ;;
+*) NEED_ROUTE=${BASE_ROUTE:-yes} ;;
+esac
+[ "$IS_TRIAL" = 0 ] || log "health check against the $BASE_DESC (default route required: $NEED_ROUTE)"
+
+# ---- health ----
+REASON=
+healthy() {
+	local up st new
+	up=$(uptime_s)
+	if [ "$up" -lt "$DRACO_CONFIRM_MIN_UPTIME" ]; then
+		REASON="uptime ${up}s < ${DRACO_CONFIRM_MIN_UPTIME}s"; return 1
+	fi
+	if ! systemctl is-active --quiet multi-user.target; then
+		REASON="multi-user.target not active"; return 1
+	fi
+	st=$(systemctl is-system-running 2>/dev/null || true)
+	case $st in
+	running|degraded) ;;
+	*) REASON="system is '$st'"; return 1 ;;
+	esac
+	if [ "$IS_TRIAL" = 1 ] && ! is_yes "$DRACO_CONFIRM_ALLOW_DEGRADED"; then
+		new=$(comm -23 <(current_failed) <(printf '%s\n' "$BASE_FAILED" | sed '/^$/d'))
+		if [ -n "$new" ]; then
+			REASON="failed units not failed on the known-good kernel: $(echo "$new" | tr '\n' ' ')"
+			return 1
+		fi
+	fi
+	if [ "$NEED_ROUTE" = yes ] && [ "$(current_route)" != yes ]; then
+		REASON="no default route"; return 1
+	fi
+	return 0
+}
+
+# ---- state writes (under the one lock, held through draco-update-boot) ----
+# Test hook: simulate a power cut right after the Nth state-changing write of a test run.
+crash_point() {
+	[ -n "${DRACO_TEST_CRASH_AFTER:-}" ] || return 0
+	local n
+	n=$(( $(cat "$DRACO_TEST_CRASH_COUNTER" 2>/dev/null || echo 0) + 1 ))
+	echo "$n" > "$DRACO_TEST_CRASH_COUNTER"
+	if [ "$n" -ge "$DRACO_TEST_CRASH_AFTER" ]; then
+		touch "$DRACO_TEST_CRASH_COUNTER.crashed"
+		kill -KILL $$
+	fi
+}
+take_lock() {
+	mkdir -p "$STATE"
+	exec 9> "$STATE/.lock"
+	flock -w 300 9 || die "another draco-aw80 boot tool is running"
+	export DRACO_LOCK_HELD="$STATE/.lock"
+}
+put() { printf '%s\n' "$2" > "$STATE/$1.tmp.$$" && mv -f "$STATE/$1.tmp.$$" "$STATE/$1" && crash_point; }
+add_bad() {
+	grep -qx -- "$1" "$STATE/bad-kernels" 2>/dev/null && return 0
+	put bad-kernels "$( { cat "$STATE/bad-kernels" 2>/dev/null || true; echo "$1"; } | awk 'NF')"
+}
+run_update_boot() {
+	local rc=0
+	"$UPDATE_BOOT" "${ROOTARG[@]}" || rc=1
+	# A simulated power cut in draco-update-boot ends this run too.
+	[ ! -e "${DRACO_TEST_CRASH_COUNTER:-/nonexistent}.crashed" ] || kill -KILL $$
+	return $rc
+}
+
+if [ "$WAIT" -eq 1 ]; then
+	START=$(uptime_s)
+	until healthy; do
+		elapsed=$(( $(uptime_s) - START ))
+		if [ "$elapsed" -ge "$DRACO_CONFIRM_TIMEOUT" ]; then
+			[ "$IS_TRIAL" = 1 ] ||
+				die "$RUNNING not healthy after ${elapsed}s ($REASON); not confirmed (not a trial boot, so no reboot)"
+			crit "TRIAL KERNEL $RUNNING NOT HEALTHY after ${elapsed}s: $REASON"
+			if env=$(fw_env) && [ "$(fw_var "$env" upgrade_available)" = 1 ]; then
+				crit "rebooting so U-Boot counts the failure (bootcount $(fw_var "$env" bootcount) of bootlimit $(fw_var "$env" bootlimit); then extlinux-fallback.conf)"
+			else
+				# The counter cannot count this failure: take the trial off the default directly.
+				crit "the U-Boot counter is not armed or not readable: menu fallback - recording $RUNNING as failed and pointing the menu at the known-good kernel"
+				take_lock
+				add_bad "$RUNNING"
+				if ! run_update_boot; then
+					# Rebooting now could boot the same kernel again, in a loop: stay up instead.
+					crit "draco-update-boot failed during the menu fallback; NOT rebooting - fix the boot menu by hand"
+					exit 1
+				fi
+			fi
+			sync
+			systemctl reboot
+			exit 1
+		fi
+		sleep "$DRACO_CONFIRM_POLL"
+	done
+	log "healthy after $(( $(uptime_s) - START ))s"
+fi
+
+# ---- record ----
+take_lock
+
+# 1. A failed trial: only the unconfirmed kernel the menu defaulted to at boot, which U-Boot gave up
+#    on. A kernel installed since then has never been booted.
+if [ -n "$FALLBACK_FROM" ]; then
+	log "recording $FALLBACK_FROM as a failed trial"
+	add_bad "$FALLBACK_FROM"
+fi
+
+# 2. The running kernel passed the health check: it is confirmed - but only with the files it booted
+#    from (the boot snapshot). If the release's files were replaced since, those new files have not
+#    run: nothing is confirmed, and draco-update-boot puts them on their own trial.
+BOOT_HASH=$(snap running_hash)
+NOW_HASH=$("$UPDATE_BOOT" "${ROOTARG[@]}" --print-hash "$RUNNING" 2>/dev/null || true)
+if [ -e "$SYSROOT/boot/vmlinuz-$RUNNING" ] && [ -n "$BOOT_HASH" ] && [ "$BOOT_HASH" != "$NOW_HASH" ]; then
+	log "the files of $RUNNING changed since boot: the new files have not run, nothing is confirmed"
+elif [ -e "$SYSROOT/boot/vmlinuz-$RUNNING" ]; then
+	if [ -r "$STATE/bad-kernels" ] && grep -qx -- "$RUNNING" "$STATE/bad-kernels"; then
+		put bad-kernels "$(grep -vx -- "$RUNNING" "$STATE/bad-kernels" || true)"
+	fi
+	hash=$NOW_HASH
+	if ! grep -qx -- "$RUNNING $hash" "$STATE/confirmed-kernels" 2>/dev/null; then
+		put confirmed-kernels "$(
+			echo "# confirmed kernels: release vmlinuz-sha256 dtb-sha256 (draco-aw80-support)"
+			grep -v '^[[:space:]]*\(#\|$\)' "$STATE/confirmed-kernels" 2>/dev/null | awk -v r="$RUNNING" '$1 != r' || true
+			echo "$RUNNING $hash"
+		)"
+	fi
+	old_good=$(sed -n 1p "$STATE/good-kernel" 2>/dev/null || true)
+	if [ "$old_good" != "$RUNNING" ]; then
+		# Keep the one before, too: draco-update-boot never lets autoremove delete it.
+		[ -z "$old_good" ] || put previous-good-kernel "$old_good"
+		put good-kernel "$RUNNING"
+		log "recorded $RUNNING as the known-good kernel${old_good:+ (previous: $old_good)}"
+	fi
+	# Health baseline of the known-good kernel, for judging the next trial kernel.
+	put baseline "$(
+		echo "# Health baseline of the known-good kernel (draco-boot-confirm); compared on trial boots."
+		echo "kernel $RUNNING"
+		echo "route $(current_route)"
+		current_failed | sed 's/^/failed /'
+	)"
+	log "baseline: default route $(sed -n 's/^route //p' "$BASELINE"), failed units: $(sed -n 's/^failed //p' "$BASELINE" | tr '\n' ' ')"
+else
+	log "running kernel $RUNNING is not installed in /boot; not recorded as known-good"
+fi
+
+# 3. Menus first, then the counter: draco-update-boot (still under our lock). This also starts a
+#    trial that had to wait (e.g. for a pending U-Boot update).
+rc=0
+run_update_boot || rc=1
+exit $rc

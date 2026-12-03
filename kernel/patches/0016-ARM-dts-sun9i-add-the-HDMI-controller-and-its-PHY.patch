@@ -1,0 +1,145 @@
+From f3598a6e80ada49894e3e6c6ac25a76184569e35 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 08:55:14 +0000
+Subject: [PATCH 16/33] ARM: dts: sun9i: add the HDMI controller and its PHY
+
+The A80's HDMI is a Synopsys DesignWare HDMI TX paired with an Allwinner
+vendor PHY - the same arrangement as the A83T, and nothing like the
+Allwinner-native controller the A10 and A31 use. Read off the block itself,
+one byte at a time:
+
+  +000 = 13  DESIGN_ID      +002 = a0  PRODUCT_ID0
+  +001 = 2a  REVISION_ID    +003 = c1  PRODUCT_ID1
+  +006 = fe  CONFIG2_ID  ->  DW_HDMI_PHY_VENDOR_PHY
+
+0xa0/0xc1 is the DesignWare signature, and the register file is byte-wide,
+hence reg-io-width = <1>: a 32-bit read returns the same byte on all four
+lanes, which is why +000 reads 0x13131313. dw-hdmi identifies it as v1.32a,
+matching DESIGN_ID 0x13 and REVISION_ID 0x2a.
+
+So no new driver is needed. The existing sun8i-a83t-dw-hdmi and
+sun8i-a83t-hdmi-phy compatibles drive it unmodified.
+
+None of this is documented: the public A80 manual has no HDMI chapter at
+all - the string does not appear anywhere in it, and there is no HDMI entry
+in its module base address table. The address comes from the vendor U-Boot,
+HDMI_BASE = REGS_AHB2_BASE + 0xd00000 with AHB2 at 0x03000000,
+cross-checked against LCD0 at +0xc00000 and DE_BE0 at +0x200000, both of
+which match this file. The interrupt comes from the vendor IRQ table, which
+maps one-to-one onto GIC SPI numbers - checked against the GMAC at 82 and
+LCD1 at 87, both already correct here. Both were then confirmed by reading
+the block on hardware.
+
+That the CCU carries two HDMI resets is itself a tell: RST_BUS_HDMI0 is the
+PHY's and RST_BUS_HDMI1 the controller's, split exactly as on the A83T.
+
+Measured on a Tronsmart Draco AW80 Telos with a TV attached: the connector
+reports connected, 256 bytes of EDID are read back over DDC, a 1920x1080@60
+mode is set with TMDS and the TCON1 pixel clock both at 148.5 MHz, and
+disabling the CRTC makes the TV report no signal.
+---
+ arch/arm/boot/dts/allwinner/sun9i-a80.dtsi | 77 ++++++++++++++++++++++
+ 1 file changed, 77 insertions(+)
+
+diff --git a/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi b/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi
+index bcc543691..e33b8402f 100644
+--- a/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi
++++ b/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi
+@@ -1070,10 +1070,82 @@ tcon1_in_drc1: endpoint {
+ 
+ 				tcon1_out: port@1 {
+ 					reg = <1>;
++
++					tcon1_out_hdmi: endpoint {
++						remote-endpoint = <&hdmi_in_tcon1>;
++					};
++				};
++			};
++		};
++
++		/*
++		 * The A80's HDMI is a Synopsys DesignWare HDMI TX paired with an
++		 * Allwinner vendor PHY - the same arrangement as the A83T, not the
++		 * Allwinner-native controller the A10/A31 use. Read off the block
++		 * itself, one byte at a time:
++		 *
++		 *   +000 = 13  DESIGN_ID     +002 = a0  PRODUCT_ID0
++		 *   +001 = 2a  REVISION_ID   +003 = c1  PRODUCT_ID1
++		 *   +006 = fe  CONFIG2_ID -> DW_HDMI_PHY_VENDOR_PHY
++		 *
++		 * 0xa0/0xc1 is the DesignWare signature and the register file is
++		 * byte-wide, hence reg-io-width = <1>: a 32-bit read returns the
++		 * same byte on all four lanes (0x13131313 at +000).
++		 *
++		 * The public A80 manual documents none of this - it has no HDMI
++		 * chapter at all. The address is from the vendor U-Boot
++		 * (REGS_AHB2_BASE + 0xd00000, AHB2 = 0x03000000), cross-checked
++		 * against LCD0 and DE_BE0; the interrupt is from the vendor IRQ
++		 * table, which maps 1:1 onto GIC SPI numbers. Both were confirmed
++		 * by reading the block on hardware.
++		 *
++		 * The CCU having two HDMI resets is itself a tell: HDMI0 is the
++		 * PHY's and HDMI1 the controller's, split exactly as on the A83T.
++		 */
++		hdmi: hdmi@3d00000 {
++			compatible = "allwinner,sun8i-a83t-dw-hdmi";
++			reg = <0x03d00000 0x10000>;
++			reg-io-width = <1>;
++			interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ccu CLK_BUS_HDMI>, <&ccu CLK_HDMI_SLOW>,
++				 <&ccu CLK_HDMI>;
++			clock-names = "iahb", "isfr", "tmds";
++			resets = <&ccu RST_BUS_HDMI1>;
++			reset-names = "ctrl";
++			phys = <&hdmi_phy>;
++			phy-names = "phy";
++			pinctrl-names = "default";
++			pinctrl-0 = <&hdmi_pins>;
++			status = "disabled";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				hdmi_in: port@0 {
++					reg = <0>;
++
++					hdmi_in_tcon1: endpoint {
++						remote-endpoint = <&tcon1_out_hdmi>;
++					};
++				};
++
++				hdmi_out: port@1 {
++					reg = <1>;
+ 				};
+ 			};
+ 		};
+ 
++		hdmi_phy: hdmi-phy@3d10000 {
++			compatible = "allwinner,sun8i-a83t-hdmi-phy";
++			reg = <0x03d10000 0x10000>;
++			clocks = <&ccu CLK_BUS_HDMI>, <&ccu CLK_HDMI_SLOW>;
++			clock-names = "bus", "mod";
++			resets = <&ccu RST_BUS_HDMI0>;
++			reset-names = "phy";
++			#phy-cells = <0>;
++		};
++
+ 		ths: thermal-sensor@6004c00 {
+ 			/*
+ 			 * Shares its base with the GPADC - the A80 memory map lists
+@@ -1193,6 +1265,11 @@ uart0_ph_pins: uart0-ph-pins {
+ 				function = "uart0";
+ 			};
+ 
++			hdmi_pins: hdmi-pins {
++				pins = "PH19", "PH20", "PH21";
++				function = "hdmi";
++			};
++
+ 			spdif_pins: spdif-pins {
+ 				pins = "PH18";
+ 				function = "spdif";
+-- 
+2.56.0
+

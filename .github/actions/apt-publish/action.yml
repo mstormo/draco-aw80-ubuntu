@@ -1,0 +1,45 @@
+name: Publish to the APT repository
+description: >
+  Runs apt/publish.sh on a directory of .debs: adds them to the flat APT repository in the
+  release "apt", re-signs the index and prunes old packages. The caller must have checked out the
+  repository, hold `contents: write`, and run in the `apt-publish` concurrency group.
+inputs:
+  debs:
+    description: Directory with the .deb files to publish
+    required: true
+  signing-key:
+    description: ASCII-armored private signing key (secrets.APT_SIGNING_KEY)
+    required: true
+  passphrase:
+    description: Passphrase of the signing key, if it has one (secrets.APT_SIGNING_PASSPHRASE)
+    required: false
+    default: ""
+  token:
+    description: GitHub token with contents:write
+    required: true
+  args:
+    description: Extra apt/publish.sh options, e.g. --replace
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install apt-ftparchive and gpg
+      shell: bash
+      run: |
+        if ! command -v apt-ftparchive >/dev/null || ! command -v gpgv >/dev/null; then
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends apt-utils gnupg gpgv
+        fi
+    - name: Publish
+      shell: bash
+      env:
+        APT_SIGNING_KEY: ${{ inputs.signing-key }}
+        APT_SIGNING_PASSPHRASE: ${{ inputs.passphrase }}
+        GH_TOKEN: ${{ inputs.token }}
+        DEBS: ${{ inputs.debs }}
+        ARGS: ${{ inputs.args }}
+      run: |
+        [ -n "$APT_SIGNING_KEY" ] || { echo "::error::The APT_SIGNING_KEY secret is not set (see docs/ci.md)"; exit 1; }
+        # shellcheck disable=SC2086 # ARGS is a list of options
+        apt/publish.sh --repo "$GITHUB_REPOSITORY" $ARGS "$DEBS"

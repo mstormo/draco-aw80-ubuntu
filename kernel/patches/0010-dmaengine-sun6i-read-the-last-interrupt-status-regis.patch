@@ -1,0 +1,40 @@
+From b3aa4415642ca8abf2ecaad1b1fd4ce0233ced18 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Sun, 30 Aug 2026 08:56:19 +0000
+Subject: [PATCH 10/33] dmaengine: sun6i: read the last interrupt status
+ register
+
+The number of status registers to walk is rounded down, so a controller
+whose channel count is not a multiple of DMA_IRQ_CHAN_NR never reads its
+last one, and interrupts from the channels it covers are neither serviced
+nor acknowledged. The H3 has twelve channels and only the first eight are
+ever looked at.
+
+Round up instead.
+
+This is reasoned from the code and has not been reproduced on hardware:
+the A80 it was noticed on has sixteen channels, an exact multiple, so it
+is unaffected. It is left without a Fixes: tag for that reason - the
+mismatch dates from commit 500fa9e76bbc ("dmaengine: sun6i: Move number
+of pchans/vchans/request to device struct"), but with no observed failure
+there is nothing to justify a backport.
+---
+ drivers/dma/sun6i-dma.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/dma/sun6i-dma.c b/drivers/dma/sun6i-dma.c
+index f863ce8f0..db8e0a047 100644
+--- a/drivers/dma/sun6i-dma.c
++++ b/drivers/dma/sun6i-dma.c
+@@ -550,7 +550,7 @@ static irqreturn_t sun6i_dma_interrupt(int irq, void *dev_id)
+ 	int i, j, ret = IRQ_NONE;
+ 	u32 status;
+ 
+-	for (i = 0; i < sdev->num_pchans / DMA_IRQ_CHAN_NR; i++) {
++	for (i = 0; i < DIV_ROUND_UP(sdev->num_pchans, DMA_IRQ_CHAN_NR); i++) {
+ 		status = readl(sdev->base + DMA_IRQ_STAT(i));
+ 		if (!status)
+ 			continue;
+-- 
+2.56.0
+

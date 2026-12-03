@@ -1,0 +1,128 @@
+name: u-boot
+
+# Builds U-Boot, packages it as u-boot-draco-aw80, publishes the package to the APT repository and
+# attaches the image to a release u-boot-<version>. See docs/ci.md.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "u-boot/**"
+      - ".github/workflows/u-boot.yml"
+  workflow_dispatch:
+    inputs:
+      draco_rev:
+        description: "Draco revision N in <uboot-version>+draco<N> (empty: number of commits that touched u-boot/)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.deb.outputs.version }}
+      deb: ${{ steps.deb.outputs.deb }}
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends ca-certificates git build-essential bc bison \
+            flex gcc-arm-linux-gnueabihf libssl-dev libgnutls28-dev uuid-dev python3 python3-dev \
+            python3-setuptools python3-pyelftools swig dpkg-dev
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # the default draco revision counts the commits that touched u-boot/
+      - name: Version
+        id: rev
+        env:
+          IN_REV: ${{ inputs.draco_rev }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          rev=${IN_REV:-$(git rev-list --count HEAD -- u-boot/)}
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          # Fixed dates: the same commit gives the same image and the same .deb, so a re-run is a no-op.
+          sde=$(git log -1 --format=%ct -- u-boot/)
+          echo "sde=$sde" >> "$GITHUB_OUTPUT"
+          echo "draco revision $rev, SOURCE_DATE_EPOCH $sde"
+      - name: Build U-Boot
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.rev.outputs.sde }}
+        run: |
+          export GIT_COMMITTER_DATE="@$SOURCE_DATE_EPOCH +0000"
+          # absolute paths: build.sh runs make -C <src>, so a relative O= would land inside the tree
+          u-boot/build.sh --out "$GITHUB_WORKSPACE/build/u-boot" --cache "$GITHUB_WORKSPACE/build/cache/u-boot"
+      - name: Package
+        id: deb
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.rev.outputs.sde }}
+          REV: ${{ steps.rev.outputs.rev }}
+        run: |
+          deb=$(u-boot/build-deb.sh --in build/u-boot --out dist --draco-rev "$REV")
+          dpkg-deb -I "$deb"
+          echo "deb=$(basename "$deb")" >> "$GITHUB_OUTPUT"
+          echo "version=$(dpkg-deb -f "$deb" Version)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: u-boot
+          path: |
+            dist/*.deb
+            build/u-boot/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build
+    # Only main publishes; a manual run on another branch builds and stops here.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: apt-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: u-boot
+          path: artifact
+      - name: Publish to the APT repository
+        uses: ./.github/actions/apt-publish
+        with:
+          debs: artifact/dist
+          signing-key: ${{ secrets.APT_SIGNING_KEY }}
+          passphrase: ${{ secrets.APT_SIGNING_PASSPHRASE }}
+          token: ${{ github.token }}
+      - name: Attach the image to release u-boot-<version>
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          name="u-boot-$(printf '%s' "$VERSION" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-')"
+          files=(artifact/build/u-boot/u-boot-sunxi-with-spl.bin artifact/build/u-boot/default-env.txt
+                 artifact/build/u-boot/u-boot.cfg artifact/build/u-boot/SHA256SUMS)
+          notes="U-Boot for the Tronsmart Draco AW80, package version \`$VERSION\` (commit ${GITHUB_SHA::12}).
+
+          \`u-boot-sunxi-with-spl.bin\` goes to byte offset 8192 of the boot device. On the board, install
+          the \`u-boot-draco-aw80\` package and apply it with \`draco-update-uboot\`; see u-boot/README.md.
+
+          Build: $RUN_URL"
+          if gh release view "$name" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$name" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$name" --notes "$notes" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$name" "${files[@]}" --title "U-Boot $VERSION" --notes "$notes" \
+              --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
+          fi

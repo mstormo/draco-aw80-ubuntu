@@ -1,0 +1,13 @@
+[Unit]
+Description=Draco: grow the root partition and filesystem to fill the SD card (first boot)
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=sysinit.target
+ConditionPathExists=!/var/lib/draco-growroot.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/draco-growroot
+
+[Install]
+WantedBy=sysinit.target

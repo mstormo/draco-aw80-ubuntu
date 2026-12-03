@@ -1,0 +1,69 @@
+name: support
+
+# Builds draco-aw80-support (tests included) and publishes it to the APT repository.
+# A push that changes the package without a new debian/changelog version fails at the publish
+# step ("already published with different contents"); see docs/ci.md.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packaging/**"
+      - "apt/draco-aw80.gpg"
+      - "apt/draco-aw80.asc"
+      - ".github/workflows/support.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 30
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends ca-certificates git build-essential debhelper lintian
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build (runs the package tests first)
+        run: packaging/build.sh --out "$GITHUB_WORKSPACE/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: support-deb
+          path: dist/*.deb
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build
+    # Only main publishes; a manual run on another branch builds and stops here.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: apt-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: support-deb
+          path: dist
+      - name: Publish to the APT repository
+        uses: ./.github/actions/apt-publish
+        with:
+          debs: dist
+          signing-key: ${{ secrets.APT_SIGNING_KEY }}
+          passphrase: ${{ secrets.APT_SIGNING_PASSPHRASE }}
+          token: ${{ github.token }}

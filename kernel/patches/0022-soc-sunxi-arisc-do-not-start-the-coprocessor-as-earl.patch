@@ -1,0 +1,66 @@
+From 807d059ac91102c6c72e9f5d596cf4da4f51155d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 11:05:38 +0000
+Subject: [PATCH 22/33] soc: sunxi: arisc: do not start the coprocessor as
+ early as possible
+
+Starting the AR100 at around 3.8 s of boot - which is what happens as soon
+as its firmware is reachable that early, e.g. from an initramfs rather
+than the rootfs - leaves it permanently unable to read or write any
+voltage rail. It completes the startup handshake, answers the first query
+correctly, and from a second or so later reports 0 mV for every rail type
+for the rest of the session, taking the A15 cluster's operating point with
+it.
+
+Started ~600 ms later it works, and keeps working for hours. Confirmed by
+alternating the firmware between the initramfs and the rootfs across
+reboots with nothing else changed:
+
+	fw in initramfs, AR100 starts 3.8 s   type29 = 0 mV     type14 = 0 mV
+	fw on rootfs,    AR100 starts 4.4 s   type29 = 1200 mV  type14 = 600 mV
+
+The boot ordering of the RSB bus and the AXP806 is identical in both, so
+what it races with is not identified yet. Nothing needs the coprocessor
+before userspace, so keep its start point where it is known good instead
+of as early as it can possibly be, and leave a comment saying why. A
+proper fix should verify the voltage service after the handshake and
+restart the firmware if it is dead.
+---
+ drivers/soc/sunxi/sunxi_arisc.c | 21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/sunxi/sunxi_arisc.c b/drivers/soc/sunxi/sunxi_arisc.c
+index 4a562bb1f..1202df1d2 100644
+--- a/drivers/soc/sunxi/sunxi_arisc.c
++++ b/drivers/soc/sunxi/sunxi_arisc.c
+@@ -373,7 +373,26 @@ static int sunxi_arisc_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	platform_set_drvdata(pdev, ar);
+-	schedule_delayed_work(&ar->fw_work, msecs_to_jiffies(1000));
++
++	/*
++	 * Do not start the coprocessor the moment its firmware is reachable.
++	 *
++	 * Started at around 3.8 s of boot - which is what happens as soon as
++	 * the blob is put in an initramfs instead of on the rootfs - it
++	 * completes its handshake, answers one voltage query correctly, and
++	 * then reports 0 mV for EVERY rail for the rest of the session. The
++	 * CPU-B rail can no longer be read or set, so the A15 cluster comes
++	 * up at whatever c1cpux was left at (408 MHz) instead of its 1.8 GHz
++	 * operating point, and nothing in any return code says so.
++	 *
++	 * Started ~600 ms later it works and keeps working for hours. The
++	 * boot ordering of the RSB bus and the AXP806 is identical either
++	 * way, so what it races with is not yet identified - see
++	 * 45-a15-cluster-solved.md. Until it is, keep the start point where
++	 * it is known good rather than as early as possible; nothing needs
++	 * the coprocessor before userspace anyway.
++	 */
++	schedule_delayed_work(&ar->fw_work, msecs_to_jiffies(3000));
+ 	return 0;
+ }
+ 
+-- 
+2.56.0
+

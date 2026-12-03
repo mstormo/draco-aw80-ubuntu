@@ -1,0 +1,6 @@
+# Fallback in case the driver name differs: the A80 GMAC lives at 0x830000.
+[Match]
+Path=platform-830000.ethernet
+
+[Link]
+Name=eth0

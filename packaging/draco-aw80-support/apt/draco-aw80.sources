@@ -1,0 +1,5 @@
+# Packages for the Tronsmart Draco AW80 (kernel, boot integration), installed by draco-aw80-support.
+Types: deb
+URIs: https://github.com/mstormo/draco-aw80-ubuntu/releases/download/apt
+Suites: ./
+Signed-By: /usr/share/keyrings/draco-aw80.gpg

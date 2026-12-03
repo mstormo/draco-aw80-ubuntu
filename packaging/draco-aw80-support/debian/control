@@ -1,0 +1,32 @@
+Source: draco-aw80-support
+Section: admin
+Priority: optional
+Maintainer: Marius Storm-Olsen <mstormo@gmail.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/mstormo/draco-aw80-ubuntu
+
+Package: draco-aw80-support
+Architecture: all
+Depends: u-boot-tools,
+         libubootenv-tool,
+         initramfs-tools,
+         systemd,
+         unattended-upgrades,
+         util-linux,
+         ${misc:Depends}
+Recommends: wireless-regdb, iw
+Description: Boot integration for the Tronsmart Draco AW80 (Allwinner A80)
+ On-board integration for Ubuntu on the Tronsmart Draco AW80 TV box:
+  - draco-update-boot regenerates the U-Boot extlinux menus whenever a kernel
+    is installed or removed. A new kernel boots on trial with the U-Boot boot
+    counter armed, and U-Boot falls back to the last known-good kernel after
+    three failed boots.
+  - draco-boot-confirm.service records a kernel as known-good after a healthy
+    boot and clears the boot counter.
+  - /etc/fw_env.config is generated for the device the system booted from.
+  - draco-update-uboot installs a new U-Boot image on the boot device,
+    with checks.
+  - systemd hardware watchdog settings, WiFi power save off, one-time test
+    boots (draco.once), and the APT source for the project's packages.

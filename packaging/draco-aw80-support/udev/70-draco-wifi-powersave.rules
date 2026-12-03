@@ -1,0 +1,3 @@
+# brcmfmac (AP6335/BCM4339) with power save on sleeps through broadcasts/ARP and the
+# box drops off the network for minutes while still associated. Keep it awake.
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="brcmfmac", RUN+="/usr/sbin/iw dev $name set power_save off"

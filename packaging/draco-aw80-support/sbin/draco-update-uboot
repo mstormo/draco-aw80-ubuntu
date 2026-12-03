@@ -1,0 +1,272 @@
+#!/bin/bash
+# draco-update-uboot - install a new u-boot-sunxi-with-spl.bin on the device the system booted from,
+# or reset the saved U-Boot environment there.
+#
+# Usage: draco-update-uboot [--check] [--yes] [--force] FILE
+#        draco-update-uboot --reset-env [--yes] [--force]
+#
+#   --check      only validate FILE (no device access)
+#   --yes        actually write; without it, everything is checked and nothing is written
+#   --force      go ahead even while a kernel trial is pending, or without a fw_env.config for the
+#                boot device (the environment then cannot be checked or updated)
+#   --reset-env  zero the 64 KiB U-Boot environment area (0xC0000..0xD0000) of the boot device, so
+#                the next boot starts from the running U-Boot's compiled defaults (it saves them once
+#                and restarts). This fixes an environment saved by a U-Boot whose bootcmd has no
+#                draco_env check, which would otherwise stay in effect forever.
+#
+# The image goes to byte offset 8192 of the boot device (the device the root filesystem is on, as
+# long as it carries a sunxi boot image itself). FILE must start with a sunxi eGON.BT0 header with a
+# correct checksum and be smaller than 760 KiB, so it ends before the U-Boot environment at 0xC0000
+# and before the first partition. After writing, the bytes are read back from the device and
+# compared.
+#
+# U-Boot environment: U-Boot runs the *saved* bootcmd, which resets the environment to the running
+# binary's defaults (and saves it, then restarts once) whenever draco_env does not equal the schema
+# literal in that bootcmd. After a verified write this tool deletes draco_env from the saved
+# environment, so the first boot of the new U-Boot applies the new image's defaults. If FILE is
+# already installed but draco_env is still set (an update interrupted between the write and the
+# environment change), it only deletes draco_env. An environment reset clears the boot counter, so
+# this refuses while a kernel trial is pending (upgrade_available=1) unless --force is given.
+#
+# Limitation: the boot device is the disk holding the root filesystem. Booting U-Boot from the SD
+# card with the root filesystem on the eMMC (or the reverse) is not supported.
+set -euo pipefail
+
+PROG=draco-update-uboot
+LIBEXEC=${DRACO_LIBEXEC:-/usr/libexec/draco-aw80}
+# Test redirects (as in boot-device): device nodes under DRACO_DEVROOT may be regular files.
+DEVROOT=${DRACO_DEVROOT:-}
+SYSFS=${DRACO_SYSFS:-/sys}
+FW_ENV_CONFIG=${DRACO_FW_ENV_CONFIG:-/etc/fw_env.config}
+NODEF=/nonexistent/draco-aw80-no-default-env
+STATE_DIR=${DRACO_STATE_DIR:-/var/lib/draco-aw80}
+# Written (image sha256) before an image write whose env change is still to come; removed once
+# draco_env was deleted. Only with this marker does a rerun "finish an interrupted update".
+# Known window: a power cut after deleting draco_env but before removing the marker, followed by a
+# boot (U-Boot resets and saves its env, draco_env=1 again) and a rerun, deletes draco_env once
+# more: one extra, harmless environment reset. Without that boot the rerun just drops the marker.
+PENDING=$STATE_DIR/uboot-update-pending
+OFFSET=8192
+MAX_SIZE=$((760 * 1024))
+ENV_OFFSET=$((0xC0000))
+ENV_SIZE=$((0x10000))
+STAMP=$((0x5F0A6C39))
+
+die() { echo "$PROG: error: $*" >&2; exit 1; }
+log() { echo "$PROG: $*" >&2; }
+
+CHECK=0
+YES=0
+FORCE=0
+RESET_ENV=0
+FILE=
+while [ $# -gt 0 ]; do
+	case $1 in
+	--check) CHECK=1; shift ;;
+	--yes|-y) YES=1; shift ;;
+	--force) FORCE=1; shift ;;
+	--reset-env) RESET_ENV=1; shift ;;
+	-h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-*) die "unknown option: $1" ;;
+	*) [ -z "$FILE" ] || die "only one FILE"; FILE=$1; shift ;;
+	esac
+done
+if [ "$RESET_ENV" -eq 1 ]; then
+	[ -z "$FILE" ] && [ "$CHECK" -eq 0 ] || die "--reset-env takes no FILE and no --check"
+else
+	[ -n "$FILE" ] || die "usage: $PROG [--check] [--yes] [--force] u-boot-sunxi-with-spl.bin | --reset-env [--yes] [--force]"
+	[ -f "$FILE" ] || die "$FILE is not a file"
+fi
+
+# ---- validate the image ----
+if [ "$RESET_ENV" -eq 0 ]; then
+	SIZE=$(stat -c %s "$FILE")
+	[ "$SIZE" -lt "$MAX_SIZE" ] || die "$FILE is $SIZE bytes; must be < $MAX_SIZE (it would overwrite the environment)"
+	[ "$SIZE" -ge 32768 ] || die "$FILE is only $SIZE bytes; not a u-boot-sunxi-with-spl.bin"
+
+	magic=$(dd if="$FILE" bs=1 skip=4 count=8 2>/dev/null)
+	[ "$magic" = eGON.BT0 ] || die "$FILE has no eGON.BT0 magic at offset 4; not a sunxi SPL image"
+
+	u32() { od -An -tu4 -v -j "$2" -N 4 "$1" | tr -d '[:space:]'; }
+	stored=$(u32 "$FILE" 12)
+	length=$(u32 "$FILE" 16)
+	[ $((length % 4)) -eq 0 ] && [ "$length" -ge 512 ] && [ "$length" -le "$SIZE" ] ||
+		die "$FILE: implausible SPL length $length"
+	sum=$(od -An -tu4 -v -N "$length" "$FILE" | awk -v stored="$stored" -v stamp="$STAMP" '
+		{ for (i = 1; i <= NF; i++) s += $i }
+		END { s = s - stored + stamp; printf "%.0f\n", s - int(s / 4294967296) * 4294967296 }')
+	[ "$sum" = "$stored" ] || die "$FILE: SPL checksum mismatch (header $stored, computed $sum)"
+	NEW_SCHEMA=$(grep -a -o 'test "${draco_env}" != "[0-9]*"' "$FILE" | head -n 1 | sed 's/.*!= "\([0-9]*\)"/\1/' || true)
+	log "$FILE: sunxi SPL ($length bytes, checksum ok), $SIZE bytes total, env schema ${NEW_SCHEMA:-none}"
+	[ "$CHECK" -eq 0 ] || exit 0
+fi
+
+# ---- target: the boot device (root filesystem's disk, with U-Boot at 8 KiB) ----
+[ "$(id -u)" -eq 0 ] || [ -n "$DEVROOT" ] || die "must run as root"
+# The one lock shared by all draco-aw80 tools that change boot state.
+mkdir -p "$STATE_DIR"
+exec 9> "$STATE_DIR/.lock"
+flock -w 120 9 || die "another draco-aw80 boot tool is running"
+out=$("$LIBEXEC/boot-device") || die "cannot determine the boot device; nothing written"
+DEV=$(echo "$out" | sed -n 1p)
+KIND=$(echo "$out" | sed -n 2p)
+TARGET=$DEVROOT$DEV
+[ -b "$TARGET" ] || { [ -n "$DEVROOT" ] && [ -f "$TARGET" ]; } || die "$DEV is not a block device"
+disk=${DEV#/dev/}
+
+# No partition may overlap the area that is written.
+if [ "$RESET_ENV" -eq 1 ]; then
+	AREA_START=$ENV_OFFSET; AREA_END=$((ENV_OFFSET + ENV_SIZE)); AREA="environment area"
+else
+	AREA_START=$OFFSET; AREA_END=$((OFFSET + SIZE)); AREA="image area"
+fi
+for p in "$SYSFS"/block/"$disk"/"$disk"p*; do
+	[ -r "$p/start" ] || continue
+	pstart=$(( $(cat "$p/start") * 512 ))
+	psize=$(( $(cat "$p/size" 2>/dev/null || echo 1) * 512 ))
+	if [ "$pstart" -lt "$AREA_END" ] && [ $((pstart + psize)) -gt "$AREA_START" ]; then
+		die "partition ${p##*/} (bytes $pstart..$((pstart + psize))) overlaps the $AREA ($AREA_START..$AREA_END)"
+	fi
+done
+
+if command -v gnudd >/dev/null; then DD="gnudd"; DIRECT="iflag=direct"; else DD="dd"; DIRECT=""; fi
+read_area() { # read_area OFFSET BYTES -> stdout
+	blockdev --flushbufs "$TARGET" 2>/dev/null || true
+	# shellcheck disable=SC2086
+	$DD if="$TARGET" bs=512 skip=$(($1 / 512)) count=$(( ($2 + 511) / 512 )) $DIRECT status=none
+}
+
+# ---- the saved U-Boot environment ----
+# Without a fw_env.config for this device the environment cannot be checked: a pending kernel trial
+# would go unnoticed, and draco_env could not be deleted (or a reset not be judged). Refuse.
+CFG_PROBLEM=
+if [ ! -r "$FW_ENV_CONFIG" ]; then
+	CFG_PROBLEM="$FW_ENV_CONFIG is missing"
+else
+	cfgdev=$(awk '!/^[[:space:]]*(#|$)/ {print $1; exit}' "$FW_ENV_CONFIG")
+	[ "$cfgdev" = "$DEV" ] || CFG_PROBLEM="$FW_ENV_CONFIG points at '$cfgdev', not the boot device $DEV"
+fi
+if [ -n "$CFG_PROBLEM" ]; then
+	[ "$FORCE" -eq 1 ] || die "$CFG_PROBLEM: the U-Boot environment cannot be checked, so a pending kernel trial and the draco_env reset cannot be handled. Fix it ('sudo systemctl restart draco-fw-env.service') or use --force"
+	log "WARNING: --force: $CFG_PROBLEM; the U-Boot environment is neither checked nor updated"
+fi
+# ENV_STATE: valid (bootcmd with the draco_env check), legacy (valid, bootcmd without it), none.
+ENV_STATE=none
+ENVDUMP=
+fw_env() { # print the env if it is valid and fw_env.config points at the boot device
+	[ -r "$FW_ENV_CONFIG" ] && command -v fw_printenv >/dev/null || return 1
+	local cfgdev out
+	cfgdev=$(awk '!/^[[:space:]]*(#|$)/ {print $1; exit}' "$FW_ENV_CONFIG")
+	if [ "$cfgdev" != "$DEV" ]; then
+		log "WARNING: $FW_ENV_CONFIG points at '$cfgdev', not the boot device $DEV; U-Boot environment not read"
+		return 1
+	fi
+	out=$(fw_printenv -c "$FW_ENV_CONFIG" -f "$NODEF" 2>&1) || return 1
+	! printf '%s\n' "$out" | grep -q 'Cannot read environment' || return 1
+	printf '%s\n' "$out"
+}
+if ENVDUMP=$(fw_env); then
+	if printf '%s\n' "$ENVDUMP" | grep -q '^bootcmd=.*draco_env'; then ENV_STATE=valid; else ENV_STATE=legacy; fi
+fi
+env_has() { printf '%s\n' "$ENVDUMP" | grep -q "^$1="; }
+refuse_if_trial() {
+	local armed
+	armed=$(printf '%s\n' "$ENVDUMP" | sed -n 's/^upgrade_available=//p')
+	[ "${armed:-0}" != 0 ] || return 0
+	[ "$FORCE" -eq 1 ] || die "a kernel trial is pending (upgrade_available=$armed); the environment reset would cancel its fallback. Let draco-boot-confirm finish (or boot the known-good kernel) first, or use --force"
+	log "WARNING: --force: the pending kernel trial loses its boot counter"
+}
+delete_draco_env() {
+	# Deleting the variable makes the saved bootcmd's schema check fail on the next boot.
+	if fw_setenv -c "$FW_ENV_CONFIG" -f "$NODEF" draco_env &&
+		! fw_printenv -c "$FW_ENV_CONFIG" -f "$NODEF" 2>/dev/null | grep -q '^draco_env='; then
+		log "deleted draco_env: the next boot applies this U-Boot's default environment (one extra restart)"
+		rm -f "$PENDING"
+	else
+		die "draco_env could not be deleted; the old environment stays in effect. Run: fw_setenv draco_env"
+	fi
+}
+
+# ---- --reset-env ----
+if [ "$RESET_ENV" -eq 1 ]; then
+	refuse_if_trial
+	log "the next boot starts from the running U-Boot's compiled defaults (it saves them once and restarts);"
+	log "the boot counter and any manual U-Boot settings are lost"
+	if [ "$YES" -ne 1 ]; then
+		log "would zero the U-Boot environment area $ENV_OFFSET..$((ENV_OFFSET + ENV_SIZE)) of $DEV ($KIND); rerun with --yes"
+		exit 0
+	fi
+	log "zeroing the U-Boot environment area $ENV_OFFSET..$((ENV_OFFSET + ENV_SIZE)) of $DEV ($KIND) with $DD"
+	$DD if=/dev/zero of="$TARGET" bs=512 seek=$((ENV_OFFSET / 512)) count=$((ENV_SIZE / 512)) conv=notrunc,fsync status=none
+	sync
+	if [ "$(read_area "$ENV_OFFSET" "$ENV_SIZE" | tr -d '\0' | wc -c)" -eq 0 ]; then
+		log "verified: the environment area is zero"
+	else
+		die "READ-BACK MISMATCH on $DEV: the environment area is not zero"
+	fi
+	exit 0
+fi
+
+# ---- image already installed ----
+FILE_SHA=$(sha256sum "$FILE" | cut -d' ' -f1)
+if read_area "$OFFSET" "$SIZE" | cmp -s -n "$SIZE" - "$FILE"; then
+	log "$DEV ($KIND) already has exactly this U-Boot; the image is not rewritten"
+	marker=$(sed -n 1p "$PENDING" 2>/dev/null || true)
+	if [ -n "$marker" ] && [ "$marker" != "$FILE_SHA" ]; then
+		log "ignoring a pending-update marker for another image"
+		[ "$YES" -ne 1 ] || rm -f "$PENDING"
+		marker=
+	fi
+	if [ -n "$marker" ] && [ "$ENV_STATE" = valid ] && env_has draco_env; then
+		# The image was written, but the environment change did not happen (interrupted update).
+		log "finishing an interrupted update of this image: deleting draco_env"
+		refuse_if_trial
+		if [ "$YES" -ne 1 ]; then
+			log "would delete draco_env; rerun with --yes"
+			exit 0
+		fi
+		delete_draco_env
+	elif [ "$ENV_STATE" = legacy ]; then
+		log "WARNING: the saved environment's bootcmd has no draco_env check; fix it with: $PROG --reset-env --yes"
+	else
+		if [ -n "$marker" ] && [ "$YES" -eq 1 ]; then rm -f "$PENDING"; fi
+		log "nothing to do"
+	fi
+	exit 0
+fi
+
+# ---- write the image ----
+case $ENV_STATE in
+valid)
+	refuse_if_trial
+	log "after writing, draco_env is deleted from the saved environment: the first boot of the new U-Boot"
+	log "resets the environment to the new image's defaults (env schema ${NEW_SCHEMA:-?}), saves it and restarts"
+	log "once. This clears the boot counter (upgrade_available/bootcount) and manual U-Boot settings." ;;
+legacy)
+	log "WARNING: the saved U-Boot environment on $DEV has a bootcmd without the draco_env check; that old"
+	log "         bootcmd stays in effect after the update. Fix it with: $PROG --reset-env --yes" ;;
+none)
+	log "no valid saved U-Boot environment; the new U-Boot initialises and saves it on its first boot (and restarts once)" ;;
+esac
+
+if [ "$YES" -ne 1 ]; then
+	log "would write $FILE ($SIZE bytes) to $DEV ($KIND) at offset $OFFSET; rerun with --yes"
+	exit 0
+fi
+
+if [ "$ENV_STATE" = valid ]; then
+	# Before the write: if anything stops between the write and deleting draco_env, a rerun
+	# finishes the update.
+	mkdir -p "$STATE_DIR" && printf '%s\n' "$FILE_SHA" > "$PENDING.tmp" && mv -f "$PENDING.tmp" "$PENDING" ||
+		die "cannot write $PENDING; nothing written"
+fi
+log "writing $FILE to $DEV ($KIND) at offset $OFFSET with $DD"
+$DD if="$FILE" of="$TARGET" bs=512 seek=$((OFFSET / 512)) conv=notrunc,fsync status=none
+sync
+if read_area "$OFFSET" "$SIZE" | cmp -s -n "$SIZE" - "$FILE"; then
+	log "verified: $DEV now carries $FILE"
+else
+	die "READ-BACK MISMATCH on $DEV: do not reboot; rewrite the image or restore a backup"
+fi
+
+[ "$ENV_STATE" != valid ] || delete_draco_env

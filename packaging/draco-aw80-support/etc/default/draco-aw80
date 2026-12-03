@@ -1,0 +1,27 @@
+# Settings for draco-update-boot and draco-boot-confirm (package draco-aw80-support).
+# After changing them, run: sudo draco-update-boot
+
+# Kernel command line for every boot menu entry. root= is added automatically.
+# panic=10 reboots 10 s after a kernel panic, so a panicking trial kernel counts as a failed boot.
+DRACO_CMDLINE="rootfstype=ext4 rootwait ro console=ttyS0,115200n8 console=tty1 maxcpus=4 a15=off panic=10"
+
+# Value for root=, e.g. PARTUUID=0a1b2c3d-01. Empty: the PARTUUID of the running root filesystem.
+DRACO_ROOT=""
+
+# Boot menu timeout, in tenths of a second.
+DRACO_TIMEOUT=30
+
+# Health check of draco-boot-confirm.service: "no regression against the known-good kernel".
+# When a kernel is confirmed, its failed units and whether it had a default route are recorded in
+# /var/lib/draco-aw80/baseline. A trial kernel is healthy once uptime >= DRACO_CONFIRM_MIN_UPTIME,
+# multi-user.target is reached, systemd has finished starting, no unit has failed that had not
+# failed on the known-good kernel, and a default route exists if required (see below).
+# A trial kernel that is not healthy within DRACO_CONFIRM_TIMEOUT seconds is rebooted, so U-Boot
+# counts the failure and boots the known-good kernel after 3 failed boots.
+DRACO_CONFIRM_TIMEOUT=300
+DRACO_CONFIRM_MIN_UPTIME=60
+DRACO_CONFIRM_POLL=10
+# Default route required: auto (if the known-good kernel had one), yes, or no.
+DRACO_CONFIRM_REQUIRE_NETWORK=auto
+# yes: ignore failed units when judging a trial kernel.
+DRACO_CONFIRM_ALLOW_DEGRADED=no

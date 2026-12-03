@@ -1,0 +1,101 @@
+draco-aw80-support (0.2.5) resolute; urgency=medium
+
+  * boot-confirm confirms only the file hashes recorded by the early boot
+    snapshot; files replaced during the confirm window are not confirmed
+    and go through their own trial.
+  * An unparseable confirmed-kernels is treated as missing state (loud
+    warning), then the first-run seed applies; no hashless migration.
+  * Menu fallback: no reboot when draco-update-boot failed.
+  * An identical reinstall withdraws the reboot request its preinst run made.
+  * No arming at all while a U-Boot update is pending.
+  * Kernel hooks match exactly the release names draco-update-boot accepts.
+  * Known limitations documented.
+
+ -- Marius Storm-Olsen <mstormo@gmail.com>  Thu, 03 Dec 2026 02:00:00 +0000
+
+draco-aw80-support (0.2.4) resolute; urgency=medium
+
+  * A kernel's identity is its release plus the sha256 of its vmlinuz and
+    device tree: a rebuilt package of the same release is untested again.
+    New kernel preinst hook moves the known-good role away from a release
+    before it is overwritten; postinst restores it for identical files.
+  * Kernel releases <version>-<abi>-draco<N> are supported next to
+    <version>-draco and <version>-<abi>-draco; sorted by version, ABI, N.
+  * No new trial while a U-Boot update is pending (the env reset would drop
+    the counter); boot-confirm starts it after the next healthy boot.
+  * The first run records the running kernel (image build: the newest) as
+    the confirmed seed; no later "running kernel is known-good" shortcut.
+  * draco-boot-snapshot.service records the boot early; a trial is judged
+    from that, and an unhealthy trial whose counter cannot count gets a menu
+    fallback (marked failed, menu to known-good, reboot).
+  * Removing the running kernel is refused; device tree copy failures fail
+    the hook and the kernel is not offered.
+
+ -- Marius Storm-Olsen <mstormo@gmail.com>  Thu, 03 Dec 2026 00:30:00 +0000
+
+draco-aw80-support (0.2.3) resolute; urgency=medium
+
+  * Boot state machine restructured around two invariants, kept after every
+    single write: the main menu defaults to a non-known-good kernel only
+    while the boot counter is armed; the fallback menu always defaults to a
+    confirmed kernel.
+  * boot-confirm only records state (failed trial, confirmed/known-good,
+    baseline) and lets draco-update-boot rewrite the menus before it disarms;
+    it no longer touches the counter itself. Trial/fallback detection uses
+    the menu default at boot, the armed counter and the confirmed kernels.
+  * One lock (/var/lib/draco-aw80/.lock) for draco-update-boot, boot-confirm
+    and draco-update-uboot.
+  * New kernel prerm hook: menus move away from a kernel before its files
+    are removed; removing the last confirmed kernel is refused.
+  * The known-good kernel is only ever a confirmed one (good, previous-good,
+    confirmed-kernels); switching between them arms the counter meanwhile.
+  * Crash-injection tests over every write of ten transitions.
+
+ -- Marius Storm-Olsen <mstormo@gmail.com>  Wed, 02 Dec 2026 23:00:00 +0000
+
+draco-aw80-support (0.2.2) resolute; urgency=medium
+
+  * draco-update-boot: snapshot the trial state and boot counter before
+    arming; if the main menu cannot be written, restore exactly that state
+    (a previous trial stays armed and the default) instead of disarming.
+  * Trial removal is menu-first: the menu defaults to the known-good kernel
+    before the counter is disarmed and the trial state is dropped.
+  * draco-update-uboot: /var/lib/draco-aw80/uboot-update-pending marks an
+    image write whose env change is pending; only then does a rerun delete
+    draco_env, so a rerun after a completed update is a no-op.
+
+ -- Marius Storm-Olsen <mstormo@gmail.com>  Wed, 02 Dec 2026 22:00:00 +0000
+
+draco-aw80-support (0.2.1) resolute; urgency=medium
+
+  * apt-daily/apt-daily-upgrade timer drop-ins: lists at 01:30, upgrade at
+    02:30 (local time), so updates land before the 04:00 reboot.
+  * A new kernel becomes the boot default only once the U-Boot boot counter
+    is armed (armed before the menu is written; disarmed if that fails).
+    Otherwise the known-good kernel stays the default and the new kernel is
+    only listed, without a reboot request.
+  * boot-confirm: a failed trial is only recorded if the menu defaulted to it.
+  * Never autoremove the previous known-good kernel either.
+  * draco-update-uboot refuses without a fw_env.config for the boot device
+    unless --force.
+
+ -- Marius Storm-Olsen <mstormo@gmail.com>  Wed, 02 Dec 2026 21:00:00 +0000
+
+draco-aw80-support (0.2.0) resolute; urgency=medium
+
+  * Unattended upgrades: Ubuntu security updates and the Draco repository are
+    installed nightly; reboot at 04:00 when needed (new kernels on trial).
+  * Generate APT::NeverAutoRemove for the known-good and the trial kernel.
+  * Signal /run/reboot-required when a kernel trial is armed.
+  * Enable apt-daily.timer and apt-daily-upgrade.timer unless masked.
+
+ -- Marius Storm-Olsen <mstormo@gmail.com>  Wed, 02 Dec 2026 20:00:00 +0000
+
+draco-aw80-support (0.1.0) resolute; urgency=medium
+
+  * Initial release: extlinux menu generator with trial/known-good kernels and
+    U-Boot boot counter, boot confirmation service, fw_env.config generator,
+    guarded U-Boot updater, systemd watchdog, WiFi power-save rule, one-time
+    test boots, APT source.
+
+ -- Marius Storm-Olsen <mstormo@gmail.com>  Wed, 02 Dec 2026 12:00:00 +0000

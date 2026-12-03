@@ -1,0 +1,72 @@
+From 506e7db866b8e0cda142380e0a7186e1c01cbfc0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Thu, 27 Aug 2026 23:42:16 +0000
+Subject: [PATCH 04/33] net: stmmac: wait for the PHY to answer MDIO before
+ registering the bus
+
+On a cold boot the RTL8211E on this board does not answer MDIO by the
+time stmmac_mdio_register() scans, so no PHY is found and the interface
+is unusable until the driver is unbound and rebound by hand.
+
+Poll PHYSID1 for a bounded period before registering. Measured at 40 ms
+on a cold boot and 0 ms on a warm one, against a 3 s ceiling.
+
+NOT-FOR-UPSTREAM-AS-IS: this pokes dwmac1000 MII_ADDR/MII_DATA directly
+from stmmac_dvr_probe(). It is a measurement harness that happens to be
+correct. Proper form is a retry in the sunxi glue or a settle property.
+---
+ .../net/ethernet/stmicro/stmmac/stmmac_main.c | 38 +++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+index 403bcf196..5ff85e62e 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+@@ -8090,6 +8090,44 @@ static int __stmmac_dvr_probe(struct device *device,
+ 	if (!pm_runtime_enabled(device))
+ 		pm_runtime_enable(device);
+ 
++	/*
++	 * On a cold power-on this board's RTL8211E is not yet answering when
++	 * stmmac would normally scan: the PHY's supplies only come up when the
++	 * AXP binds, ~180 ms before probe reaches here, and phylib's scan is a
++	 * one-shot - miss it and eth0 comes up with no PHY at all.
++	 *
++	 * Poll PHYSID1 directly (dwmac1000 MII_ADDR/MII_DATA) until the PHY
++	 * answers, so warm boots cost nothing and cold boots wait only as long
++	 * as they must.
++	 */
++	{
++		unsigned int waited = 0;
++		u32 val = 0;
++		int busy;
++
++		while (waited < 3000) {
++			writel(0x00000091, priv->ioaddr + 0x10);
++			for (busy = 0; busy < 10000; busy++) {
++				if (!(readl(priv->ioaddr + 0x10) & 1))
++					break;
++				udelay(1);
++			}
++			val = readl(priv->ioaddr + 0x14) & 0xffff;
++			if (val && val != 0xffff)
++				break;
++			msleep(20);
++			waited += 20;
++		}
++		if (val && val != 0xffff)
++			dev_info(priv->device,
++				 "PHY answered PHYSID1=%04x after %u ms of settle\n",
++				 val, waited);
++		else
++			dev_info(priv->device,
++				 "no PHY answer after %u ms, scanning anyway\n",
++				 waited);
++	}
++
+ 	ret = stmmac_mdio_register(ndev);
+ 	if (ret < 0) {
+ 		dev_err_probe(priv->device, ret,
+-- 
+2.56.0
+

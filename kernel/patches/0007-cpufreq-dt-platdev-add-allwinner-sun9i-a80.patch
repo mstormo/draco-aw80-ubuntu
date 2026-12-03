@@ -1,0 +1,25 @@
+From bb8a0e00ad797a452e0c7c4a488c99c204a8fb94 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Thu, 27 Aug 2026 23:42:17 +0000
+Subject: [PATCH 07/33] cpufreq: dt-platdev: add allwinner,sun9i-a80
+
+Allow the generic DT cpufreq driver to bind on the A80.
+---
+ drivers/cpufreq/cpufreq-dt-platdev.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/cpufreq/cpufreq-dt-platdev.c b/drivers/cpufreq/cpufreq-dt-platdev.c
+index 25fd3b191..c5a6e52f8 100644
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -26,6 +26,7 @@ static const struct of_device_id allowlist[] __initconst = {
+ 	{ .compatible = "allwinner,sun8i-a23", },
+ 	{ .compatible = "allwinner,sun8i-a83t", },
+ 	{ .compatible = "allwinner,sun8i-h3", },
++	{ .compatible = "allwinner,sun9i-a80", },
+ 
+ 	{ .compatible = "apm,xgene-shadowcat", },
+ 
+-- 
+2.56.0
+

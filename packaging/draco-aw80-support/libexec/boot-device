@@ -1,0 +1,38 @@
+#!/bin/sh
+# boot-device - print the whole-disk device the running system booted from (e.g. /dev/mmcblk0)
+# and its kind (SD or MMC), one per line. Fails rather than guessing.
+#
+# The boot device is taken to be the MMC disk that holds the root filesystem, and it must carry a
+# sunxi boot image (eGON.BT0) at the 8 KiB offset, i.e. U-Boot was loaded from it.
+# Test overrides: DRACO_ROOT_SOURCE (root device node), DRACO_SYSFS (sysfs mount point),
+# DRACO_DEVROOT (directory prefixed to /dev/... for the image check).
+set -eu
+
+PROG=draco-boot-device
+SYSFS=${DRACO_SYSFS:-/sys}
+die() { echo "$PROG: $*" >&2; exit 1; }
+
+src=${DRACO_ROOT_SOURCE:-$(findmnt -n -o SOURCE / 2>/dev/null || true)}
+[ -n "$src" ] || die "cannot find the root filesystem's device"
+case $src in
+/dev/mmcblk[0-9]*p[0-9]*) ;;
+*) die "root filesystem is on '$src', not an MMC partition; refusing to guess the boot device" ;;
+esac
+part=${src#/dev/}
+disk=${part%p*}
+case $disk in mmcblk[0-9]|mmcblk[0-9][0-9]) ;; *) die "unexpected device name '$src'" ;; esac
+[ -e "$SYSFS/block/$disk/$part/partition" ] || die "$part is not a partition of $disk"
+
+type=$(cat "$SYSFS/block/$disk/device/type" 2>/dev/null || true)
+case $type in
+SD|MMC) ;;
+*) die "$disk has unknown MMC type '$type'; refusing to guess" ;;
+esac
+
+dev=${DRACO_DEVROOT:-}/dev/$disk
+[ -e "$dev" ] || die "$dev does not exist"
+magic=$(dd if="$dev" bs=1 skip=8196 count=8 2>/dev/null | tr -d '\0' || true)
+[ "$magic" = eGON.BT0 ] || die "$dev has no sunxi boot image at 8 KiB; U-Boot was not loaded from it"
+
+echo "/dev/$disk"
+echo "$type"

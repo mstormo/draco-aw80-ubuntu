@@ -1,0 +1,51 @@
+From b42a08f8e504a766af3c74daf21f04fe60a22c08 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Sun, 30 Aug 2026 08:56:19 +0000
+Subject: [PATCH 09/33] dmaengine: sun6i: fix interrupt attribution above
+ channel 7
+
+Each DMA_IRQ_STAT register describes DMA_IRQ_CHAN_NR (8) channels, and
+sun6i_dma_start_desc() enables a channel's interrupt in register
+pchan->idx / DMA_IRQ_CHAN_NR at offset pchan->idx % DMA_IRQ_CHAN_NR.
+
+The interrupt handler does not apply the same mapping on the way back: it
+walks the status registers with i but indexes the channel array with j
+alone, so a completion reported in register 1 - channels 8 to 15 - is
+credited to channel j instead of channel 8 + j. The descriptor of a
+channel that has already completed is then completed a second time, and
+
+  BUG_ON(tx->cookie < DMA_MIN_COOKIE)
+
+in dma_cookie_complete() fires.
+
+Triggering it needs more than eight channels busy at once, which is why it
+has gone unnoticed; the A31 and the A80 both have sixteen.
+
+Measured on an A80 (Tronsmart Draco AW80 Telos) with dmatest, 4 threads on
+each of 53 channels, 400 iterations each:
+
+  before: kernel BUG at drivers/dma/dmaengine.h:54, in sun6i_dma_interrupt,
+          within two minutes, every time
+  after:  208 threads, 400 iterations each, 0 failures
+
+Fixes: 555859308723 ("dmaengine: sun6i: Add driver for the Allwinner A31 DMA controller")
+---
+ drivers/dma/sun6i-dma.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/dma/sun6i-dma.c b/drivers/dma/sun6i-dma.c
+index 7704b016a..f863ce8f0 100644
+--- a/drivers/dma/sun6i-dma.c
++++ b/drivers/dma/sun6i-dma.c
+@@ -561,7 +561,7 @@ static irqreturn_t sun6i_dma_interrupt(int irq, void *dev_id)
+ 		writel(status, sdev->base + DMA_IRQ_STAT(i));
+ 
+ 		for (j = 0; (j < DMA_IRQ_CHAN_NR) && status; j++) {
+-			pchan = sdev->pchans + j;
++			pchan = sdev->pchans + i * DMA_IRQ_CHAN_NR + j;
+ 			vchan = pchan->vchan;
+ 			if (vchan && (status & vchan->irq_type)) {
+ 				if (vchan->cyclic) {
+-- 
+2.56.0
+

@@ -1,0 +1,69 @@
+From e4b3c43630b1a00b399dd971b4cfbd3d503f3299 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 09:24:18 +0000
+Subject: [PATCH 18/33] ARM: dts: sun9i: ask for the IR clock to run off the 24
+ MHz oscillator
+
+The A80 board comes out of its bootloader with r_ir_clk muxed to osc32k and
+M=15 - 32768/16 = 2048 Hz - where sunxi-cir wants 8 MHz.
+
+That is not a small error, because the driver converts hardware sample
+counts to microseconds on the assumption that its clk_set_rate(8 MHz)
+succeeded. A mod0 factors clock only divides from whatever parent it
+already has and never reparents, so the request silently lands about 3900x
+off and nothing decodes at all. A 9 ms NEC leader was being reported as
+32 us:
+
+  before:  +32 -1456 +16 -62704 +16
+  after:   +9088 -4432 +544 -592 +576 -568 ... +552 -1704 +576 -1672
+
+With the clock at 24 MHz / 3 the same remote decodes first time: 59 NEC
+frames, eleven distinct scancodes, all address 0x10.
+
+NOT SUFFICIENT ON ITS OWN. These properties are correct and do reach the
+DTB - assigned-clock-parents resolves to clk-24M, and the device probes -
+but the mux still reads 0 after a reboot, and only writing the register by
+hand makes it take. r_ir_clk is registered with CLK_OF_DECLARE_DRIVER, so
+it exists both as an early clock and as a platform driver, and
+of_clk_set_defaults appears not to reach the instance the IR device
+resolves.
+
+The better fix is probably to give the factors clock a determine_rate that
+can choose a parent, so that clk_set_rate(8 MHz) does the right thing by
+itself on every sunxi SoC using a mod0 clock. This is kept because the
+description of the hardware is correct even though the plumbing does not
+yet honour it.
+---
+ arch/arm/boot/dts/allwinner/sun9i-a80.dtsi | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi b/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi
+index e33b8402f..18ed40962 100644
+--- a/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi
++++ b/arch/arm/boot/dts/allwinner/sun9i-a80.dtsi
+@@ -1471,6 +1471,22 @@ r_ir: ir@8002000 {
+ 			pinctrl-0 = <&r_ir_pins>;
+ 			clocks = <&apbs_gates 1>, <&r_ir_clk>;
+ 			clock-names = "apb", "ir";
++			/*
++			 * The board comes out of the bootloader with r_ir_clk
++			 * muxed to osc32k and M=15 - 32768/16 = 2048 Hz.
++			 * sunxi-cir asks for 8 MHz and converts hardware
++			 * sample counts to microseconds assuming it got it,
++			 * but a mod0 clock only divides from whatever parent
++			 * it already has and never reparents. Nothing decodes:
++			 * a 9 ms NEC leader is reported as 32 us.
++			 *
++			 * These go on the consumer, not on r_ir_clk itself -
++			 * that is a CLK_OF_DECLARE clock with no platform
++			 * device, so of_clk_set_defaults() never runs for it.
++			 */
++			assigned-clocks = <&r_ir_clk>;
++			assigned-clock-parents = <&osc24M>;
++			assigned-clock-rates = <8000000>;
+ 			resets = <&apbs_rst 1>;
+ 			reg = <0x08002000 0x40>;
+ 			status = "disabled";
+-- 
+2.56.0
+

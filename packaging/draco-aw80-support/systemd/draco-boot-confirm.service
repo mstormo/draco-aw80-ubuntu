@@ -1,0 +1,19 @@
+[Unit]
+Description=Draco: record the running kernel as known-good after a healthy boot
+# Confirms a healthy boot (known-good kernel, boot counter cleared). A trial kernel that is not
+# as healthy as the known-good kernel within DRACO_CONFIRM_TIMEOUT is rebooted; after 3 failed
+# boots U-Boot boots the known-good kernel. See /etc/default/draco-aw80.
+# network-online.target is pulled in so its wait-online unit runs; if it fails, that is a failed
+# unit, judged against the known-good kernel's baseline like any other.
+After=multi-user.target network-online.target draco-fw-env.service
+Wants=network-online.target draco-fw-env.service
+ConditionPathExists=/usr/sbin/draco-update-boot
+
+[Service]
+# Not oneshot: a oneshot job would keep systemd "starting" while this waits for "running".
+Type=exec
+ExecStart=/usr/libexec/draco-aw80/boot-confirm
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Regenerate the Draco AW80 boot menus after a kernel is installed or removed.
+# Arguments from the kernel package: $1 = kernel release, $2 = image path.
+set -e
+[ -x /usr/sbin/draco-update-boot ] || exit 0
+# Draco releases exactly as draco-update-boot accepts them: <version>[-<abi>]-draco[<N>].
+is_draco() { printf '%s\n' "$1" | grep -Eq '^[0-9]+(\.[0-9]+)+(-[0-9]+)?-draco[0-9]*$'; }
+if is_draco "${1:-}"; then
+	exec /usr/sbin/draco-update-boot --installed "$1"
+fi
+exec /usr/sbin/draco-update-boot

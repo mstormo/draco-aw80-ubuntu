@@ -1,0 +1,14 @@
+[Unit]
+Description=Draco: point /etc/fw_env.config at the boot device's U-Boot environment
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/draco-aw80/fw-env-config
+
+[Install]
+WantedBy=sysinit.target

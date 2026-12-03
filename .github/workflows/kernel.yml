@@ -1,0 +1,211 @@
+name: kernel
+
+# Builds the Draco kernel packages for the newest Ubuntu resolute kernel tag (or a given tag) and
+# publishes them to the APT repository (release "apt") and to a per-build release kernel-<rel>.
+# See docs/ci.md.
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Ubuntu kernel tag, e.g. Ubuntu-7.0.0-46.46 (empty: newest resolute 7.0.0 tag)"
+        required: false
+        default: ""
+      draco_rev:
+        description: "Draco revision N in <ver>-<abi>.<upload>+draco<N>"
+        required: false
+        default: "1"
+      force:
+        description: "Build and publish even if this version is already in the APT repository"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+      kernelrelease: ${{ steps.target.outputs.kernelrelease }}
+      version: ${{ steps.target.outputs.version }}
+      package: ${{ steps.target.outputs.package }}
+      patches: ${{ steps.target.outputs.patches }}
+      needed: ${{ steps.target.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch the published Packages index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/apt"
+          if gh release download apt --repo "$GITHUB_REPOSITORY" --pattern Packages --dir "$RUNNER_TEMP/apt"; then
+            echo "Published: $(grep -c '^Package:' "$RUNNER_TEMP/apt/Packages") packages"
+          else
+            echo "No published Packages index (release 'apt' or its Packages asset is missing)"
+            : > "$RUNNER_TEMP/apt/Packages"
+          fi
+      - name: Determine the kernel to build
+        id: target
+        env:
+          IN_TAG: ${{ inputs.tag }}
+          IN_REV: ${{ inputs.draco_rev || '1' }}
+          IN_FORCE: ${{ inputs.force && 'true' || 'false' }}
+        run: |
+          args=(--draco-rev "$IN_REV" --packages "$RUNNER_TEMP/apt/Packages")
+          [ -z "$IN_TAG" ] || args+=(--tag "$IN_TAG")
+          [ "$IN_FORCE" != true ] || args+=(--force)
+          .github/scripts/kernel-target.sh "${args[@]}" | tee -a "$GITHUB_OUTPUT"
+      - name: Summary
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+          PKG: ${{ steps.target.outputs.package }}
+          VER: ${{ steps.target.outputs.version }}
+          NEEDED: ${{ steps.target.outputs.needed }}
+        run: |
+          {
+            echo "### Kernel"
+            echo "Ubuntu tag \`$TAG\` -> \`$PKG\` \`$VER\`"
+            if [ "$NEEDED" = true ]; then echo "Building."; else echo "Already published; nothing to do."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: check
+    if: needs.check.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      # The build runs in ubuntu:26.04 via an explicit `docker run` (not `container:`), so that
+      # this step can free the runner's disk before any image is pulled.
+      - name: Free disk space on the runner
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/julia* \
+            /opt/microsoft /opt/google /usr/local/share/chromium /usr/local/share/powershell
+          sudo docker image prune --all --force > /dev/null || true
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore the Ubuntu kernel git cache
+        uses: actions/cache@v4
+        with:
+          # Only the git database: build.sh checks the tag out again.
+          path: build/cache/kernel/linux-resolute/.git
+          key: kernel-git-${{ needs.check.outputs.tag }}
+          restore-keys: |
+            kernel-git-
+      - name: Build in ubuntu:26.04
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          DRACO_REV: ${{ inputs.draco_rev || '1' }}
+        run: |
+          HOST_UID=$(id -u) HOST_GID=$(id -g)
+          export HOST_UID HOST_GID
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w -e HOST_UID -e HOST_GID ubuntu:26.04 \
+            bash .github/scripts/kernel-build-container.sh "$TAG" "$DRACO_REV"
+      - name: Check the packages
+        env:
+          REL: ${{ needs.check.outputs.kernelrelease }}
+          VER: ${{ needs.check.outputs.version }}
+        run: |
+          ls -l build/kernel
+          test -f "build/kernel/linux-image-${REL}_${VER}_armhf.deb"
+          test -f "build/kernel/linux-image-draco_${VER}_armhf.deb"
+          if ls build/kernel/linux-libc-dev* 2>/dev/null; then echo "::error::linux-libc-dev must not be published"; exit 1; fi
+          df -h /
+      - name: Upload the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-debs
+          path: build/kernel/linux-image-*.deb
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Upload the device tree, config and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-extras
+          path: |
+            build/kernel/*.dtb
+            build/kernel/config-*
+            build/kernel-logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish:
+    needs: [check, build]
+    # Only main publishes; a manual run on another branch builds and stops here.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: apt-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-debs
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-extras
+          path: extras
+      - name: Refuse linux-libc-dev
+        run: |
+          ls -l dist
+          if ls dist/linux-libc-dev* 2>/dev/null; then echo "::error::linux-libc-dev must not be published"; exit 1; fi
+      - name: Publish to the APT repository
+        uses: ./.github/actions/apt-publish
+        with:
+          debs: dist
+          signing-key: ${{ secrets.APT_SIGNING_KEY }}
+          passphrase: ${{ secrets.APT_SIGNING_PASSPHRASE }}
+          token: ${{ github.token }}
+          args: ${{ inputs.force && '--replace' || '' }}
+      - name: Attach to release kernel-${{ needs.check.outputs.kernelrelease }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          REL: ${{ needs.check.outputs.kernelrelease }}
+          VER: ${{ needs.check.outputs.version }}
+          PATCHES: ${{ needs.check.outputs.patches }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p rel
+          # Same normalised asset names as the APT repository ("+" and "~" become ".").
+          for f in dist/*.deb extras/*.dtb "extras/config-$REL"; do
+            [ -f "$f" ] || continue
+            n=$(basename "$f" | LC_ALL=C tr -c 'A-Za-z0-9._\n-' '.')
+            cp "$f" "rel/$n"
+          done
+          (cd rel && sha256sum -- * > SHA256SUMS)
+          notes="Kernel \`$REL\`, package version \`$VER\`.
+
+          - Ubuntu kernel tag: \`$TAG\`
+          - Draco patches applied: $PATCHES (kernel/patches/series at ${GITHUB_SHA::12})
+          - Build: $RUN_URL
+
+          Install from the APT repository (\`apt install linux-image-draco\`), see docs/updating.md.
+          The image package also carries the device tree under \`/usr/lib/linux-image-$REL/\`."
+          name="kernel-$REL"
+          if gh release view "$name" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$name" rel/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$name" --notes "$notes" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$name" rel/* --title "Kernel $REL ($VER)" --notes "$notes" \
+              --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
+          fi

@@ -1,0 +1,44 @@
+From 324cb04dfbcdc7130739af65e0e56527a67c5bc6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 19:44:25 +0000
+Subject: [PATCH] sunxi: draco: use this board's own DRAM clock and impedance
+
+CONFIG_DRAM_CLK=672 was inherited from Merrii_A80_Optimus_defconfig, and
+CONFIG_DRAM_ZQ=4145117 is just the MACH_SUN9I default. This board's own
+script.bin says dram_clk = 600 and dram_zq = 0x3b3bbb - and so does
+Sunchip_CX-A99_defconfig, which was already in this tree, one file away,
+and which matches this board on the card-detect pin too.
+
+On sun9i CONFIG_DRAM_ZQ is three impedance bytes - CK/CA, DX0/DX1 and
+DX2/DX3 - written to the PHY's zq[n].pr registers. It is per-board data
+about output drive and on-die termination, not a generic constant, and the
+sunxi DRAM calibration notes are explicit that such settings are good for
+one device model and sometimes one PCB revision.
+
+To be clear about what this does not do: it was tried as a fix for the A15
+memory corruption and had no effect whatsoever, 14/15 corrupt before and
+after. It is applied because the values are right, not because they helped,
+and it costs about 11% of memory bandwidth.
+---
+ configs/draco-extlinux_defconfig | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/configs/draco-extlinux_defconfig b/configs/draco-extlinux_defconfig
+index c5cdf537..e9a231d5 100644
+--- a/configs/draco-extlinux_defconfig
++++ b/configs/draco-extlinux_defconfig
+@@ -2,9 +2,10 @@ CONFIG_ARM=y
+ CONFIG_ARCH_SUNXI=y
+ CONFIG_ENV_OFFSET=0xC0000
+ CONFIG_DEFAULT_DEVICE_TREE="allwinner/sun9i-a80-tronsmart-draco"
+-CONFIG_DRAM_CLK=672
++CONFIG_DRAM_CLK=600
+ CONFIG_SPL=y
+ CONFIG_MACH_SUN9I=y
++CONFIG_DRAM_ZQ=3881915
+ CONFIG_SPL_SUNXI_EARLY_WATCHDOG=y
+ CONFIG_MMC_SUNXI_SLOT_EXTRA=2
+ CONFIG_BOOT_RETRY=y
+-- 
+2.53.0
+

@@ -1,0 +1,6 @@
+0001-sunxi-dram_sun9i-report-the-full-DRAM-size.patch
+0002-sunxi-add-Tronsmart-Draco-AW80-Telos-board-support.patch
+0003-sunxi-arm-a-watchdog-in-SPL.patch
+0004-sunxi-draco-enable-the-U-Boot-availability-options.patch
+0005-sunxi-draco-use-this-board-s-own-DRAM-clock-and-impe.patch
+0006-sunxi-draco-enable-CMD_MEMTEST-to-validate-the-3.5-G.patch

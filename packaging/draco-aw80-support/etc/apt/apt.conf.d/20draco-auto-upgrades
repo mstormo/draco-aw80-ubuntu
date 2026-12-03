@@ -1,0 +1,4 @@
+// Daily package list refresh and unattended upgrade (package draco-aw80-support).
+// Read after Ubuntu's 20auto-upgrades, so these values win; override in 99draco-local.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";

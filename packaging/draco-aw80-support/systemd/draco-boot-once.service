@@ -1,0 +1,16 @@
+[Unit]
+Description=Draco: restore the default boot entry after a one-time test boot
+# A test kernel booted with "draco.once" on its command line puts the extlinux
+# default back to "ubuntu" as early as possible, so any later reboot (crash,
+# watchdog, power cycle) comes back to the known-good kernel.
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+ConditionKernelCommandLine=draco.once
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sed -i "s/^default .*/default ubuntu/" /boot/extlinux/extlinux.conf && sync && echo "draco-boot-once: default restored to ubuntu" > /dev/kmsg'
+
+[Install]
+WantedBy=sysinit.target

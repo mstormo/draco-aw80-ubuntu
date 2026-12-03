@@ -1,0 +1,13 @@
+#!/bin/sh
+# Before a Draco kernel package of a release that is already installed is unpacked (a reinstall or
+# a rebuild of the same release): move the known-good role away from that release while its old
+# files are still in place. The postinst hook gives it back if the new files are identical.
+# Arguments from the kernel package: $1 = kernel release, $2 = image path; DEB_MAINT_PARAMS holds
+# the maintainer script arguments ("install", "upgrade <old version>", ...).
+set -e
+[ -x /usr/sbin/draco-update-boot ] || exit 0
+# Draco releases exactly as draco-update-boot accepts them: <version>[-<abi>]-draco[<N>].
+is_draco() { printf '%s\n' "$1" | grep -Eq '^[0-9]+(\.[0-9]+)+(-[0-9]+)?-draco[0-9]*$'; }
+is_draco "${1:-}" || exit 0
+[ -e "/boot/vmlinuz-$1" ] || exit 0
+exec /usr/sbin/draco-update-boot --replacing "$1"

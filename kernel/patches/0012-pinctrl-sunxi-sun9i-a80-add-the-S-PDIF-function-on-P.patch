@@ -1,0 +1,43 @@
+From a65a5436abfc521ea54aa3a0e908bace2a44e5cc Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 06:08:52 +0000
+Subject: [PATCH 12/33] pinctrl: sunxi: sun9i-a80: add the S/PDIF function on
+ PH18
+
+Function 3 of PH18 is listed as "Reserved" in the public A80 manual, which
+documents no S/PDIF block at all - the string does not appear anywhere in
+it, and there is no S/PDIF entry in its module base address table.
+
+The block exists. The BSP builds its S/PDIF driver for ARCH_SUN9IW1, puts
+the controller at 0x06001000, and the CCU already carries CLK_SPDIF,
+CLK_BUS_SPDIF and RST_BUS_SPDIF. The Tronsmart Draco AW80's own script.bin
+asks for spdif_dout on PH18 function 3.
+
+So this is redaction from the public manual rather than a contradiction of
+it, but it is worth being explicit that the source here is a board's
+script.bin and the vendor kernel, not Allwinner documentation.
+---
+ drivers/pinctrl/sunxi/pinctrl-sun9i-a80.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/pinctrl/sunxi/pinctrl-sun9i-a80.c b/drivers/pinctrl/sunxi/pinctrl-sun9i-a80.c
+index 61137c7f0..d234e5293 100644
+--- a/drivers/pinctrl/sunxi/pinctrl-sun9i-a80.c
++++ b/drivers/pinctrl/sunxi/pinctrl-sun9i-a80.c
+@@ -701,6 +701,13 @@ static const struct sunxi_desc_pin sun9i_a80_pins[] = {
+ 		  SUNXI_FUNCTION(0x0, "gpio_in"),
+ 		  SUNXI_FUNCTION(0x1, "gpio_out"),
+ 		  SUNXI_FUNCTION(0x2, "spi3"),		/* CS1 */
++		  /*
++		   * Function 3 is "Reserved" in the public A80 manual, which
++		   * documents no S/PDIF block at all. The Draco AW80's own
++		   * script.bin asks for PH18 function 3 as spdif_dout, and
++		   * the BSP builds its S/PDIF driver for sun9i.
++		   */
++		  SUNXI_FUNCTION(0x3, "spdif"),		/* DOUT */
+ 		  SUNXI_FUNCTION_IRQ_BANK(0x6, 4, 18)),	/* PH_EINT18 */
+ 	SUNXI_PIN(SUNXI_PINCTRL_PIN(H, 19),
+ 		  SUNXI_FUNCTION(0x0, "gpio_in"),
+-- 
+2.56.0
+

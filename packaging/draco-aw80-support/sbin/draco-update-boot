@@ -1,0 +1,789 @@
+#!/bin/bash
+# draco-update-boot - regenerate the U-Boot extlinux menus of the Tronsmart Draco AW80.
+#
+# Usage: draco-update-boot [--dry-run] [--root DIR] [-v]
+#                          [--installed REL | --removing REL | --replacing REL]
+#        draco-update-boot [--root DIR] --print-hash REL | --query-confirmed REL
+#
+#   --dry-run          print what would be written and done, change nothing
+#   --root DIR         operate on the system tree at DIR instead of / (tests, image builds).
+#                      U-Boot env access then uses DIR/etc/fw_env.config.
+#   --installed REL    REL was just (re)installed (kernel postinst hook): forget an earlier failed
+#                      trial of it; if its files differ from what was confirmed, it is untested again
+#   --removing REL     REL is about to be removed (kernel prerm hook): regenerate everything as if it
+#                      were gone, before its files disappear. Refuses (exit 1, which aborts the
+#                      removal) if REL is the running kernel (DRACO_ALLOW_REMOVE_RUNNING=1) or no
+#                      confirmed kernel would remain (DRACO_ALLOW_REMOVE_LAST_GOOD=1).
+#   --replacing REL    REL is about to be overwritten by a package of the same release (kernel
+#                      preinst hook): move the known-good role to another confirmed kernel first;
+#                      the postinst run restores it if the new files are identical.
+#   --print-hash REL   print the identity of REL's files (vmlinuz and device tree sha256)
+#   --query-confirmed REL  exit 0 if REL is installed and confirmed with exactly these files
+#
+# Kernel releases: <version>-draco (legacy), <version>-<abi>-draco, <version>-<abi>-draco<N>;
+# ordered by version, then ABI, then N.
+#
+# Invariants, kept after every single write (so at every possible power cut):
+#   INV-A  if the main menu's default is not the known-good kernel, the counter is armed
+#          (upgrade_available=1): arm before pointing the menu elsewhere, point it back first,
+#          disarm last.
+#   INV-B  the fallback menu's default is a confirmed kernel.
+# A kernel is confirmed if confirmed-kernels has a line "<release> <vmlinuz sha256> <dtb sha256>"
+# matching its current files: a rebuilt package of the same release is untested again. The first
+# run on a system without that file seeds it with the running kernel (in an image build: the newest
+# kernel). The known-good kernel is good-kernel if confirmed, else previous-good-kernel, else the
+# newest confirmed kernel.
+#
+# State in /var/lib/draco-aw80/: good-kernel, previous-good-kernel, confirmed-kernels,
+# trial-kernel, bad-kernels, replacing. One lock (/var/lib/draco-aw80/.lock) for all writers.
+# Settings in /etc/default/draco-aw80.
+set -euo pipefail
+
+PROG=draco-update-boot
+DTB_NAME=sun9i-a80-tronsmart-draco.dtb
+NO_DEFAULT_ENV=/nonexistent/draco-aw80-no-default-env
+LIBEXEC=${DRACO_LIBEXEC:-/usr/libexec/draco-aw80}
+
+SYSROOT=
+DRY_RUN=0
+VERBOSE=0
+INSTALLED=
+REMOVING=
+REPLACING=
+QUERY=
+QUERY_REL=
+
+log() { echo "$PROG: $*" >&2; }
+warn() { echo "$PROG: warning: $*" >&2; }
+die() { echo "$PROG: error: $*" >&2; exit 1; }
+vlog() { [ "$VERBOSE" -eq 0 ] || log "$@"; }
+# Test hook: simulate a power cut right after the Nth state-changing write of a test run.
+crash_point() {
+	[ -n "${DRACO_TEST_CRASH_AFTER:-}" ] || return 0
+	local n
+	n=$(( $(cat "$DRACO_TEST_CRASH_COUNTER" 2>/dev/null || echo 0) + 1 ))
+	echo "$n" > "$DRACO_TEST_CRASH_COUNTER"
+	if [ "$n" -ge "$DRACO_TEST_CRASH_AFTER" ]; then
+		touch "$DRACO_TEST_CRASH_COUNTER.crashed"
+		kill -KILL $$
+	fi
+}
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--dry-run|-n) DRY_RUN=1; shift ;;
+	--root) SYSROOT=${2:?--root needs a directory}; shift 2 ;;
+	--root=*) SYSROOT=${1#--root=}; shift ;;
+	--installed) INSTALLED=${2:?--installed needs a release}; shift 2 ;;
+	--installed=*) INSTALLED=${1#--installed=}; shift ;;
+	--removing) REMOVING=${2:?--removing needs a release}; shift 2 ;;
+	--removing=*) REMOVING=${1#--removing=}; shift ;;
+	--replacing) REPLACING=${2:?--replacing needs a release}; shift 2 ;;
+	--print-hash|--query-confirmed) QUERY=${1#--}; QUERY_REL=${2:?$1 needs a release}; shift 2 ;;
+	-v|--verbose) VERBOSE=1; shift ;;
+	-h|--help) sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) die "unknown argument: $1" ;;
+	esac
+done
+if [ -n "$SYSROOT" ]; then
+	[ -d "$SYSROOT" ] || die "--root $SYSROOT is not a directory"
+	SYSROOT=$(cd "$SYSROOT" && pwd)
+	[ "$SYSROOT" != / ] || SYSROOT=
+fi
+
+BOOT=$SYSROOT/boot
+EXTLINUX=$BOOT/extlinux
+STATE=$SYSROOT/var/lib/draco-aw80
+CONF=$STATE/confirmed-kernels
+FW_ENV_CONFIG=$SYSROOT/etc/fw_env.config
+KEEP_KERNELS=$SYSROOT/etc/apt/apt.conf.d/02draco-keep-kernels
+RUNDIR=$SYSROOT/run
+
+# ---- settings ----
+DRACO_CMDLINE="rootfstype=ext4 rootwait ro console=ttyS0,115200n8 console=tty1 maxcpus=4 a15=off panic=10"
+DRACO_ROOT=
+DRACO_TIMEOUT=30
+if [ -r "$SYSROOT/etc/default/draco-aw80" ]; then
+	# shellcheck disable=SC1091
+	. "$SYSROOT/etc/default/draco-aw80"
+fi
+
+# ---- helpers ----
+REL_RE='^([0-9]+(\.[0-9]+)+)(-([0-9]+))?-draco([0-9]+)?$'
+is_release() { [[ $1 =~ $REL_RE ]]; }
+sort_key() { # <version>-<abi or 0>-<N or 0>, for sort -V
+	[[ $1 =~ $REL_RE ]] || { echo "0-0-0"; return; }
+	echo "${BASH_REMATCH[1]}-${BASH_REMATCH[4]:-0}-${BASH_REMATCH[5]:-0}"
+}
+newer_than() { # newer_than A B: A sorts after B
+	[ "$1" != "$2" ] || return 1
+	[ "$(printf '%s\n%s\n' "$(sort_key "$1")" "$(sort_key "$2")" | sort -V | tail -n 1)" = "$(sort_key "$1")" ]
+}
+
+contains() { # contains WORD LIST...
+	local w=$1; shift
+	local x
+	for x in "$@"; do [ "$x" = "$w" ] && return 0; done
+	return 1
+}
+
+read_state() { # read_state NAME -> first line, or empty
+	[ -r "$STATE/$1" ] || return 0
+	sed -n '1{s/[[:space:]]*$//;p;q}' "$STATE/$1"
+}
+
+write_state() { # write_state NAME CONTENT (empty CONTENT removes the file)
+	local f=$STATE/$1
+	if [ "$DRY_RUN" -eq 1 ]; then
+		if [ -n "$2" ]; then log "would set state $1 = $(echo "$2" | tr '\n' ' ')"; else log "would clear state $1"; fi
+		return 0
+	fi
+	if [ -z "$2" ]; then
+		[ -e "$f" ] || return 0
+		rm -f "$f"
+		crash_point
+		return 0
+	fi
+	mkdir -p "$STATE"
+	printf '%s\n' "$2" > "$f.tmp.$$"
+	mv -f "$f.tmp.$$" "$f"
+	crash_point
+}
+
+# install_file SRC DEST: atomically replace DEST with SRC (removed afterwards), keeping DEST.bak.
+install_file() {
+	local src=$1 dest=$2
+	if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
+		vlog "unchanged: ${dest#"$SYSROOT"}"
+		rm -f "$src"
+		return 0
+	fi
+	if [ "$DRY_RUN" -eq 1 ]; then
+		echo "----- would write ${dest#"$SYSROOT"} -----"
+		cat "$src"
+		echo "----- end ${dest#"$SYSROOT"} -----"
+		rm -f "$src"
+		return 0
+	fi
+	# Explicit error checks: this also runs where errexit is suspended (if ! install_file ...).
+	local tmp
+	mkdir -p "$(dirname "$dest")" || return 1
+	tmp=$(mktemp "$dest.tmp.XXXXXX") || return 1
+	if ! { cat "$src" > "$tmp" && chmod 0644 "$tmp"; }; then rm -f "$tmp"; return 1; fi
+	rm -f "$src"
+	if [ -e "$dest" ] && ! cp -p "$dest" "$dest.bak"; then rm -f "$tmp"; return 1; fi
+	sync "$tmp" 2>/dev/null || sync
+	mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+	log "wrote ${dest#"$SYSROOT"}"
+	crash_point
+}
+
+menu_default() { # menu_default FILE -> kernel release of the default entry
+	awk '/^default /{d=$2} /^label /{l=$2} /^[[:space:]]+linux /{if (l==d) {sub(".*/vmlinuz-","",$2); print $2; exit}}' "$1" 2>/dev/null || true
+}
+
+# ---- kernel identity: release + the exact files ----
+khash() { # khash REL -> "<vmlinuz sha256> <dtb sha256>" of the installed files
+	local v=$BOOT/vmlinuz-$1 d=$SYSROOT/usr/lib/linux-image-$1/$DTB_NAME
+	[ -f "$d" ] || d=$BOOT/dtbs/$1/$DTB_NAME
+	[ -f "$v" ] || { echo "- -"; return; }
+	echo "$(sha256sum < "$v" | cut -d' ' -f1) $( [ -f "$d" ] && sha256sum < "$d" | cut -d' ' -f1 || echo -)"
+}
+conf_entries() { [ -r "$CONF" ] && grep -v '^[[:space:]]*\(#\|$\)' "$CONF" || true; }
+recorded_hash() { conf_entries | awk -v r="$1" '$1 == r {print $2" "$3; exit}'; }
+DROP=()   # kernels losing their confirmation in this run (written to the file after the menus)
+is_confirmed() { # is_confirmed REL: installed, and recorded with exactly the current files
+	local rec
+	[ -f "$BOOT/vmlinuz-$1" ] || return 1
+	! contains "$1" "${DROP[@]}" || return 1
+	rec=$(recorded_hash "$1")
+	[ -n "$rec" ] && [ "$rec" = "$(khash "$1")" ]
+}
+conf_content() { # conf_content [DROP...] [+ADD]: confirmed-kernels without DROP, plus "+REL" lines
+	local drop=() add=() a
+	for a in "$@"; do case $a in +*) add+=("${a#+}") ;; *) drop+=("$a") ;; esac; done
+	echo "# confirmed kernels: release vmlinuz-sha256 dtb-sha256 (draco-aw80-support)"
+	conf_entries | while read -r r h1 h2; do
+		contains "$r" "${drop[@]}" "${add[@]}" || echo "$r $h1 $h2"
+	done
+	for a in "${add[@]}"; do echo "$a $(khash "$a")"; done
+}
+
+if [ -n "$QUERY" ]; then
+	case $QUERY in
+	print-hash) khash "$QUERY_REL" ;;
+	query-confirmed) is_confirmed "$QUERY_REL" ;;
+	esac
+	exit
+fi
+
+# ---- U-Boot environment ----
+FW_ENV_DUMP=
+# fw_env_usable: 0 if the U-Boot env on the boot device is valid and has a usable boot counter.
+fw_env_usable() {
+	if [ ! -r "$FW_ENV_CONFIG" ]; then
+		warn "${FW_ENV_CONFIG#"$SYSROOT"} missing; cannot reach the U-Boot environment"
+		return 1
+	fi
+	command -v fw_printenv >/dev/null || { warn "fw_printenv not installed"; return 1; }
+	# U-Boot keeps its env on the device it was loaded from; that must be the disk holding the
+	# root filesystem, with U-Boot (eGON.BT0) at 8 KiB, and fw_env.config must point at it.
+	local bootdev cfgdev
+	if ! bootdev=$("$LIBEXEC/boot-device" 2>&1); then
+		warn "boot device check failed: $bootdev"
+		warn "U-Boot was not loaded from the root filesystem's disk (unsupported); boot counter not changed"
+		return 1
+	fi
+	bootdev=$(printf '%s\n' "$bootdev" | sed -n 1p)
+	cfgdev=$(awk '!/^[[:space:]]*(#|$)/ {print $1; exit}' "$FW_ENV_CONFIG")
+	if [ "$cfgdev" != "$bootdev" ]; then
+		warn "${FW_ENV_CONFIG#"$SYSROOT"} points at '$cfgdev', but the boot device is $bootdev; boot counter not changed"
+		return 1
+	fi
+	local out rc=0
+	out=$(fw_printenv -c "$FW_ENV_CONFIG" -f "$NO_DEFAULT_ENV" 2>&1) || rc=$?
+	if [ $rc -ne 0 ] || printf '%s\n' "$out" | grep -q 'Cannot read environment'; then
+		warn "U-Boot environment is not valid yet (U-Boot saves it on its next boot); boot counter not changed"
+		return 1
+	fi
+	FW_ENV_DUMP=$out
+	local limit alt
+	limit=$(printf '%s\n' "$out" | sed -n 's/^bootlimit=//p')
+	alt=$(printf '%s\n' "$out" | sed -n 's/^altbootcmd=//p')
+	case $limit in ''|0|*[!0-9]*)
+		warn "U-Boot environment has no bootlimit (saved by an older U-Boot? fix: draco-update-uboot --reset-env --yes); boot counter not armed"
+		return 1 ;;
+	esac
+	if [ -z "$alt" ]; then
+		warn "U-Boot environment has no altbootcmd (saved by an older U-Boot? fix: draco-update-uboot --reset-env --yes); boot counter not armed"
+		return 1
+	fi
+	return 0
+}
+
+fw_get() { printf '%s\n' "$FW_ENV_DUMP" | sed -n "s/^$1=//p" | head -n 1; }
+
+fw_set() { # fw_set NAME VALUE [NAME VALUE...]
+	if [ "$DRY_RUN" -eq 1 ]; then
+		log "would run: fw_setenv $*"
+		return 0
+	fi
+	if fw_setenv -c "$FW_ENV_CONFIG" -f "$NO_DEFAULT_ENV" "$@"; then
+		log "U-Boot env: $*"
+		crash_point
+	else
+		warn "fw_setenv $* failed"
+		return 1
+	fi
+}
+
+# A U-Boot update is pending: the next U-Boot boot runs "env default -a", which drops
+# upgrade_available. Arming now would be lost, so no new trial is started until that has happened.
+uboot_update_pending() {
+	if [ -e "$STATE/uboot-update-pending" ]; then
+		PENDING_WHY="draco-update-uboot has not finished (uboot-update-pending)"
+		return 0
+	fi
+	if [ -n "$FW_ENV_DUMP" ] && printf '%s\n' "$FW_ENV_DUMP" | grep -q '^bootcmd=.*draco_env' &&
+		! printf '%s\n' "$FW_ENV_DUMP" | grep -q '^draco_env='; then
+		PENDING_WHY="the saved U-Boot environment has no draco_env (a new U-Boot resets it on its next boot)"
+		return 0
+	fi
+	return 1
+}
+
+# Arm the counter unless it is armed already (before anything moves away from the known-good
+# kernel). Returns 1 if that is not possible.
+arm_counter() {
+	fw_env_usable || return 1
+	if uboot_update_pending; then
+		warn "not arming the counter: $PENDING_WHY"
+		return 1
+	fi
+	[ "$(fw_get upgrade_available)" = 1 ] && return 0
+	fw_set upgrade_available 1 bootcount 0
+}
+
+# ---- root device ----
+root_spec() {
+	if [ -n "$DRACO_ROOT" ]; then
+		echo "$DRACO_ROOT"
+		return 0
+	fi
+	if [ -z "$SYSROOT" ]; then
+		local src pu
+		src=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+		case $src in
+		/dev/*)
+			pu=$(blkid -s PARTUUID -o value "$src" 2>/dev/null || true)
+			[ -n "$pu" ] || pu=$(lsblk -n -d -o PARTUUID "$src" 2>/dev/null | tr -d '[:space:]' || true)
+			if [ -n "$pu" ]; then
+				echo "PARTUUID=$pu"
+				return 0
+			fi ;;
+		esac
+	fi
+	# Keep what the current menu uses.
+	if [ -r "$EXTLINUX/extlinux.conf" ]; then
+		local r
+		r=$(grep -o 'root=[^[:space:]]*' "$EXTLINUX/extlinux.conf" | head -n 1 | sed 's/^root=//' || true)
+		if [ -n "$r" ]; then
+			echo "$r"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+# ---- main ----
+# One lock for every writer (draco-update-boot, draco-boot-confirm, draco-update-uboot).
+# draco-boot-confirm holds it while it runs this and passes DRACO_LOCK_HELD.
+if [ "$DRY_RUN" -eq 0 ] && [ "${DRACO_LOCK_HELD:-}" != "$STATE/.lock" ]; then
+	mkdir -p "$STATE"
+	exec 9> "$STATE/.lock"
+	flock -w 120 9 || die "another draco-aw80 boot tool is running"
+fi
+
+# Installed kernels, oldest first.
+mapfile -t ALL < <(
+	for f in "$BOOT"/vmlinuz-*-draco "$BOOT"/vmlinuz-*-draco[0-9]*; do
+		[ -f "$f" ] || continue
+		r=${f##*/vmlinuz-}
+		is_release "$r" || continue
+		printf '%s %s\n' "$(sort_key "$r")" "$r"
+	done | sort -V -u | awk '{print $2}'
+)
+
+# Device trees. A kernel whose device tree cannot be installed is not offered, and the run fails.
+KERNELS=()
+DTB_FAIL=()
+for r in "${ALL[@]}"; do
+	src=$SYSROOT/usr/lib/linux-image-$r/$DTB_NAME
+	dst=$BOOT/dtbs/$r/$DTB_NAME
+	if [ -f "$src" ]; then
+		if ! cmp -s "$src" "$dst" 2>/dev/null; then
+			if [ "$DRY_RUN" -eq 1 ]; then
+				log "would copy ${src#"$SYSROOT"} -> ${dst#"$SYSROOT"}"
+			elif mkdir -p "$(dirname "$dst")" && cp "$src" "$dst.tmp.$$" && mv -f "$dst.tmp.$$" "$dst"; then
+				log "installed ${dst#"$SYSROOT"}"
+			else
+				rm -f "$dst.tmp.$$"
+				echo "$PROG: ERROR: could not install the device tree of $r; $r is not offered" >&2
+				DTB_FAIL+=("$r")
+				continue
+			fi
+		fi
+	elif [ ! -f "$dst" ]; then
+		warn "kernel $r has no $DTB_NAME (neither in /usr/lib/linux-image-$r nor /boot/dtbs/$r); not offered"
+		continue
+	fi
+	KERNELS+=("$r")
+done
+
+# Device trees of kernels that are gone.
+for d in "$BOOT"/dtbs/*; do
+	[ -d "$d" ] || continue
+	r=${d##*/}
+	is_release "$r" || continue
+	[ ! -e "$BOOT/vmlinuz-$r" ] || continue
+	if [ "$DRY_RUN" -eq 1 ]; then
+		log "would remove ${d#"$SYSROOT"}/$DTB_NAME"
+	else
+		rm -f "$d/$DTB_NAME"
+		rmdir "$d" 2>/dev/null || true
+		log "removed device tree of removed kernel $r"
+	fi
+done
+
+RUNNING=${DRACO_RUNNING_KERNEL:-$(uname -r)}
+
+# --removing: from here on, REL is treated as already gone.
+refuse_removal() { # refuse_removal REASON OVERRIDE-VARIABLE
+	if [ "$(eval "echo \${$2:-0}")" = 1 ]; then
+		warn "$2=1: removing $REMOVING although $1"
+		return 0
+	fi
+	die "refusing to remove kernel $REMOVING: $1. Set $2=1 to override"
+}
+if [ -n "$REMOVING" ]; then
+	if [ "$REMOVING" = "$RUNNING" ]; then
+		refuse_removal "it is the running kernel; boot another kernel first" DRACO_ALLOW_REMOVE_RUNNING
+	fi
+	mapfile -t ALL < <(for k in "${ALL[@]}"; do [ "$k" = "$REMOVING" ] || echo "$k"; done)
+	mapfile -t KERNELS < <(for k in "${KERNELS[@]}"; do [ "$k" = "$REMOVING" ] || echo "$k"; done)
+fi
+if [ ${#ALL[@]} -eq 0 ]; then
+	if [ -n "$REMOVING" ]; then refuse_removal "it is the last kernel" DRACO_ALLOW_REMOVE_LAST_GOOD; exit 0; fi
+	# E.g. a root filesystem being built: the kernel package's postinst hook runs this again.
+	log "no kernel installed yet (/boot/vmlinuz-*-draco*); nothing to do"
+	exit 0
+fi
+[ ${#KERNELS[@]} -gt 0 ] || die "no bootable kernel (/boot/vmlinuz-*-draco* with a device tree) found"
+
+ROOT_SPEC=$(root_spec) || die "cannot determine the root device; set DRACO_ROOT in /etc/default/draco-aw80"
+case $ROOT_SPEC in *[[:space:]]*) die "invalid root device '$ROOT_SPEC'" ;; esac
+APPEND="root=$ROOT_SPEC $DRACO_CMDLINE"
+
+# ---- state ----
+GOOD_STATE=$(read_state good-kernel)
+PREV_GOOD_STATE=$(read_state previous-good-kernel)
+TRIAL_STATE=$(read_state trial-kernel)
+mapfile -t BAD < <( [ -r "$STATE/bad-kernels" ] && grep -v '^[[:space:]]*$' "$STATE/bad-kernels" || true )
+
+# Forget failures of a reinstalled kernel, and of kernels no longer installed.
+NEW_BAD=()
+for b in "${BAD[@]}"; do
+	[ "$b" != "$INSTALLED" ] || { log "kernel $b reinstalled; it gets a new trial"; continue; }
+	contains "$b" "${ALL[@]}" || continue
+	NEW_BAD+=("$b")
+done
+if [ "${NEW_BAD[*]}" != "${BAD[*]}" ]; then
+	write_state bad-kernels "$(printf '%s\n' "${NEW_BAD[@]}")"
+fi
+BAD=("${NEW_BAD[@]}")
+
+# First run on this system (the package's postinst): the kernel it runs on (in an image build, the
+# newest kernel) is the confirmed starting point. An unparseable confirmed-kernels file (an entry
+# that is not "<release> <64 hex> <64 hex or ->") is treated as missing state.
+if [ -e "$CONF" ] && conf_entries | awk '!($1 ~ /-draco[0-9]*$/ && $2 ~ /^[0-9a-f]{64}$/ && ($3 ~ /^[0-9a-f]{64}$/ || $3 == "-") && NF == 3) {bad = 1} END {exit !bad}'; then
+	echo "$PROG: WARNING: ${CONF#"$SYSROOT"} is unparseable; treating the confirmation state as missing" >&2
+	[ "$DRY_RUN" -eq 1 ] || mv -f "$CONF" "$CONF.unparseable"
+fi
+if [ ! -e "$CONF" ]; then
+	if contains "$RUNNING" "${KERNELS[@]}"; then SEED=$RUNNING; else SEED=${KERNELS[${#KERNELS[@]}-1]}; fi
+	write_state confirmed-kernels "$(conf_content "+$SEED")"
+	write_state good-kernel "$SEED"
+	GOOD_STATE=$SEED
+	log "first run: recorded $SEED as the confirmed known-good kernel"
+fi
+
+# --replacing (preinst): the files of REL are about to change. If another confirmed kernel exists,
+# REL gives up its confirmation now (the old files are recorded in "replacing").
+REPLACE_STATE=$(read_state replacing)
+if [ -n "$REPLACING" ] && [ "${REPLACE_STATE%% *}" = "$REPLACING" ]; then
+	DROP+=("$REPLACING")   # a rerun after a power cut: keep the original record
+elif [ -n "$REPLACING" ] && is_confirmed "$REPLACING"; then
+	other=
+	for k in "${KERNELS[@]}"; do
+		[ "$k" != "$REPLACING" ] && is_confirmed "$k" && ! contains "$k" "${BAD[@]}" && other=$k
+	done
+	if [ -n "$other" ]; then
+		write_state replacing "$REPLACING $(recorded_hash "$REPLACING") $([ "$GOOD_STATE" = "$REPLACING" ] && echo good || echo -)"
+		DROP+=("$REPLACING")
+		log "$REPLACING is being replaced: $other is the known-good kernel until the new files are known"
+	else
+		warn "$REPLACING is being replaced and no other confirmed kernel is installed"
+	fi
+fi
+# --installed after --replacing: identical files get their confirmation back.
+RESTORE_GOOD=
+if [ -n "$INSTALLED" ] && [ -n "$REPLACE_STATE" ] && [ "${REPLACE_STATE%% *}" = "$INSTALLED" ]; then
+	read -r _ old1 old2 wasgood <<< "$REPLACE_STATE"
+	if [ "$old1 $old2" = "$(khash "$INSTALLED")" ]; then
+		log "$INSTALLED was reinstalled with identical files: confirmed again"
+		write_state confirmed-kernels "$(conf_content "$INSTALLED"; echo "$INSTALLED $old1 $old2")"
+		[ "$wasgood" != good ] || RESTORE_GOOD=$INSTALLED
+		# The preinst run asked for a reboot that is not needed any more: take back only that.
+		if read -r sig_pkg sig_created < "$RUNDIR/draco-aw80-reboot-signal" 2>/dev/null &&
+			[ "$sig_pkg" = "linux-image-$INSTALLED" ] && [ "$DRY_RUN" -eq 0 ]; then
+			grep -vx "$sig_pkg" "$RUNDIR/reboot-required.pkgs" > "$RUNDIR/reboot-required.pkgs.tmp" 2>/dev/null || true
+			mv -f "$RUNDIR/reboot-required.pkgs.tmp" "$RUNDIR/reboot-required.pkgs"
+			if [ "$sig_created" = created ] && [ ! -s "$RUNDIR/reboot-required.pkgs" ]; then
+				rm -f "$RUNDIR/reboot-required" "$RUNDIR/reboot-required.pkgs"
+			fi
+			rm -f "$RUNDIR/draco-aw80-reboot-signal"
+			log "withdrew the reboot request for $sig_pkg"
+		fi
+	else
+		log "$INSTALLED was replaced by different files: it is a new, untested kernel"
+	fi
+fi
+# Entries of kernels that are gone, and of kernels whose files changed (a rebuilt package of the
+# same release, installed without the preinst step) lose their confirmation.
+while read -r r _; do
+	[ -n "$r" ] || continue
+	if ! contains "$r" "${ALL[@]}"; then
+		DROP+=("$r")
+	elif ! is_confirmed "$r" && [ -n "$(recorded_hash "$r")" ] && [ "$r" != "$REPLACING" ]; then
+		warn "the files of $r changed since it was confirmed: it is untested again"
+		DROP+=("$r")
+	fi
+done < <(conf_entries)
+if [ ${#DROP[@]} -gt 0 ]; then
+	# A menu may still default to a kernel that loses its confirmation: arm first (INV-A). The file
+	# itself is only rewritten once both menus point elsewhere (INV-B), at the end of this run.
+	for r in "${DROP[@]}"; do
+		if [ "$(menu_default "$EXTLINUX/extlinux.conf")" = "$r" ] || [ "$(menu_default "$EXTLINUX/extlinux-fallback.conf")" = "$r" ]; then
+			arm_counter || warn "could not arm the counter before unconfirming $r"
+			break
+		fi
+	done
+fi
+if [ -n "$RESTORE_GOOD" ]; then
+	write_state good-kernel "$RESTORE_GOOD"
+	GOOD_STATE=$RESTORE_GOOD
+fi
+
+# The known-good kernel: only ever a confirmed one.
+GOOD=
+if [ -n "$GOOD_STATE" ] && contains "$GOOD_STATE" "${KERNELS[@]}" && is_confirmed "$GOOD_STATE"; then
+	GOOD=$GOOD_STATE
+elif [ -n "$PREV_GOOD_STATE" ] && contains "$PREV_GOOD_STATE" "${KERNELS[@]}" && is_confirmed "$PREV_GOOD_STATE"; then
+	GOOD=$PREV_GOOD_STATE
+	warn "known-good kernel ${GOOD_STATE:-?} is not available; using the previous known-good kernel $GOOD"
+else
+	for pass in nonbad any; do
+		for ((i = ${#KERNELS[@]} - 1; i >= 0; i--)); do
+			is_confirmed "${KERNELS[i]}" || continue
+			[ $pass = any ] || ! contains "${KERNELS[i]}" "${BAD[@]}" || continue
+			GOOD=${KERNELS[i]}
+			break 2
+		done
+	done
+	[ -z "$GOOD" ] || warn "known-good kernel ${GOOD_STATE:-?} is not available; using the confirmed kernel $GOOD"
+fi
+# A different confirmed kernel takes over as known-good. The menus still default to the old one,
+# so arm the counter for the switch (INV-A), record the new known-good kernel, and let the rest of
+# this run rewrite the menus and disarm.
+if [ -n "$GOOD" ] && [ "$GOOD" != "$GOOD_STATE" ]; then
+	arm_counter || warn "could not arm the counter for the switch; continuing (both kernels are confirmed)"
+	write_state good-kernel "$GOOD"
+	log "known-good kernel is now $GOOD"
+fi
+if [ -z "$GOOD" ]; then
+	[ -z "$REMOVING" ] || { refuse_removal "no confirmed kernel would remain" DRACO_ALLOW_REMOVE_LAST_GOOD; exit 0; }
+	warn "NO CONFIRMED KERNEL IS INSTALLED (known-good ${GOOD_STATE:-?} was removed or its files changed)."
+	warn "  The newest kernel is put on trial with the counter armed, but the fallback menu cannot"
+	warn "  point at a confirmed kernel: if the fallback menu still names the same release, a failing"
+	warn "  kernel is NOT recovered automatically. Install a confirmed kernel or let this one be confirmed."
+fi
+
+# NEWEST: the kernel to put on trial: the newest one newer than the known-good kernel that is
+# neither confirmed nor failed. Without one, the known-good kernel stays the default.
+NEWEST=
+for ((i = ${#KERNELS[@]} - 1; i >= 0; i--)); do
+	k=${KERNELS[i]}
+	contains "$k" "${BAD[@]}" && continue
+	if [ -n "$GOOD" ]; then
+		newer_than "$k" "$GOOD" || continue
+		is_confirmed "$k" && continue
+	fi
+	NEWEST=$k
+	break
+done
+[ -n "$NEWEST" ] || NEWEST=${GOOD:-${KERNELS[${#KERNELS[@]}-1]}}
+FALLBACK=$GOOD   # empty only when no confirmed kernel is installed
+PREV_GOOD=$PREV_GOOD_STATE
+contains "$PREV_GOOD" "${KERNELS[@]}" || PREV_GOOD=
+[ "$PREV_GOOD" != "$FALLBACK" ] || PREV_GOOD=
+
+PREVIOUS=
+for ((i = ${#KERNELS[@]} - 1; i >= 0; i--)); do
+	k=${KERNELS[i]}
+	[ "$k" != "$NEWEST" ] && [ "$k" != "$FALLBACK" ] || continue
+	contains "$k" "${BAD[@]}" && continue
+	PREVIOUS=$k
+	break
+done
+
+TMPDIR_=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_"' EXIT
+
+# ---- menus ----
+TRIAL=0      # 1: DEFAULT is an armed trial kernel
+UNARMED=0    # 1: NEWEST is newer than the known-good kernel but could not be put on trial
+UNARMED_WHY="the U-Boot boot counter could not be armed (see above)"
+DEFAULT=$FALLBACK
+
+role() {
+	local k=$1
+	if [ "$k" = "$GOOD" ]; then echo "known-good"
+	elif [ "$k" = "$DEFAULT" ] && [ $TRIAL -eq 1 ]; then echo "trial"
+	elif [ "$k" = "$NEWEST" ] && [ $UNARMED -eq 1 ]; then echo "new, untested: boot counter not armed"
+	elif contains "$k" "${BAD[@]}"; then echo "failed trial"
+	else echo "previous"
+	fi
+}
+
+entry() { # entry LABEL RELEASE
+	local label=$1 k=$2
+	printf '\nlabel %s\n' "$label"
+	printf '\tmenu label Ubuntu, kernel %s (%s)\n' "$k" "$(role "$k")"
+	printf '\tlinux /boot/vmlinuz-%s\n' "$k"
+	[ ! -f "$BOOT/initrd.img-$k" ] || printf '\tinitrd /boot/initrd.img-%s\n' "$k"
+	printf '\tfdt /boot/dtbs/%s/%s\n' "$k" "$DTB_NAME"
+	printf '\tappend %s\n' "$APPEND"
+}
+
+header() { # header TITLE
+	printf '# %s\n' "$1"
+	printf '# Generated by draco-update-boot. Do not edit: set DRACO_CMDLINE in /etc/default/draco-aw80.\n'
+	printf 'menu title Draco AW80\n'
+	printf 'timeout %s\n' "$DRACO_TIMEOUT"
+	printf 'default ubuntu\n'
+}
+
+write_main_menu() {
+	{
+		header "Tronsmart Draco AW80 boot menu (normal boots)"
+		entry ubuntu "$DEFAULT"
+		[ -z "$FALLBACK" ] || [ "$FALLBACK" = "$DEFAULT" ] || entry known-good "$FALLBACK"
+		[ "$NEWEST" = "$DEFAULT" ] || [ "$NEWEST" = "$FALLBACK" ] || entry newest "$NEWEST"
+		[ -z "$PREVIOUS" ] || entry previous "$PREVIOUS"
+	} > "$TMPDIR_/extlinux.conf"
+	install_file "$TMPDIR_/extlinux.conf" "$EXTLINUX/extlinux.conf"
+}
+
+# The fallback menu first: by the time anything points at a trial kernel, the way back exists.
+# Its default is always the confirmed known-good kernel (INV-B); with none installed it is left alone.
+if [ -n "$FALLBACK" ]; then
+	{
+		header "Tronsmart Draco AW80 fallback menu (used by U-Boot after bootlimit failed boots)"
+		entry ubuntu "$FALLBACK"
+		[ "$NEWEST" = "$FALLBACK" ] || entry newest "$NEWEST"
+		[ -z "$PREVIOUS" ] || entry previous "$PREVIOUS"
+	} > "$TMPDIR_/extlinux-fallback.conf"
+	install_file "$TMPDIR_/extlinux-fallback.conf" "$EXTLINUX/extlinux-fallback.conf" ||
+		die "could not write extlinux-fallback.conf; nothing armed"
+	[ "$DRY_RUN" -eq 1 ] || sync
+fi
+
+# Ask for a reboot (unattended-upgrades' Automatic-Reboot acts on /run/reboot-required); kernels
+# built with bindeb-pkg do not do this themselves.
+signal_reboot() {
+	if [ "$DRY_RUN" -eq 1 ]; then
+		log "would create /run/reboot-required for linux-image-$DEFAULT"
+		return 0
+	fi
+	[ -d "$RUNDIR" ] || return 0
+	local created=existing
+	[ -e "$RUNDIR/reboot-required" ] || created=created
+	echo "*** System restart required ***" > "$RUNDIR/reboot-required"
+	if ! grep -qx "linux-image-$DEFAULT" "$RUNDIR/reboot-required.pkgs" 2>/dev/null; then
+		echo "linux-image-$DEFAULT" >> "$RUNDIR/reboot-required.pkgs"
+		# Remembered so an identical reinstall can take back exactly what it asked for.
+		echo "linux-image-$DEFAULT $created" > "$RUNDIR/draco-aw80-reboot-signal"
+	fi
+	log "reboot required: $DEFAULT boots on trial at the next (automatic) reboot"
+}
+
+# Snapshot of the boot state before anything changes; restored if the main menu cannot be written
+# after the counter was touched, so a failure never leaves the menu defaulting to an unarmed kernel.
+SNAP_TRIAL=$TRIAL_STATE
+SNAP_UA=
+SNAP_BC=
+COUNTER_CHANGED=0
+restore_snapshot() {
+	[ "$COUNTER_CHANGED" -eq 1 ] || return 0
+	if [ -n "$SNAP_UA" ] && [ "$SNAP_UA" != 0 ]; then
+		fw_set upgrade_available "$SNAP_UA" bootcount "${SNAP_BC:-0}" || true
+		log "restored the boot counter for the previous trial ${SNAP_TRIAL:-?} (bootcount ${SNAP_BC:-0})"
+	else
+		fw_set upgrade_available 0 bootcount 0 || true
+		log "boot counter disarmed again (it was not armed before)"
+	fi
+	write_state trial-kernel "$SNAP_TRIAL"
+}
+
+NEWLY_ARMED=0
+if [ "$NEWEST" != "$FALLBACK" ]; then
+	# A trial is wanted. Arm the counter BEFORE the main menu points at the new kernel: a power cut
+	# in between then leaves the old default with an armed counter, which boot-confirm handles (it
+	# only records a failed trial if the menu really defaulted to it).
+	if fw_env_usable; then
+		SNAP_UA=$(fw_get upgrade_available)
+		SNAP_BC=$(fw_get bootcount)
+		if uboot_update_pending; then
+			UNARMED_WHY="a U-Boot update is pending: $PENDING_WHY. The trial starts after the next boot"
+		# Already armed for exactly this: same trial, counter on, and the menu already defaults to
+		# it. Otherwise (re)arm with bootcount 0, e.g. after a power cut between arming and the
+		# menu write, or when a newer kernel replaces a trial that is still pending.
+		elif [ "$TRIAL_STATE" = "$NEWEST" ] && [ "$SNAP_UA" = 1 ] &&
+			[ "$(menu_default "$EXTLINUX/extlinux.conf")" = "$NEWEST" ]; then
+			log "trial of $NEWEST already armed (bootcount ${SNAP_BC:-0})"
+			TRIAL=1; DEFAULT=$NEWEST
+		elif fw_set upgrade_available 1 bootcount 0; then
+			COUNTER_CHANGED=1
+			write_state trial-kernel "$NEWEST"
+			TRIAL=1; DEFAULT=$NEWEST; NEWLY_ARMED=1
+		fi
+	elif [ -e "$STATE/uboot-update-pending" ]; then
+		UNARMED_WHY="a U-Boot update is pending (uboot-update-pending). The trial starts after the next boot"
+	fi
+	[ $TRIAL -eq 1 ] || UNARMED=1
+fi
+if [ -z "$FALLBACK" ] && [ $TRIAL -eq 0 ]; then
+	warn "no confirmed kernel and the boot counter cannot be armed: the menus are left unchanged"
+	exit 0
+fi
+
+# The main menu. On failure, put back exactly what was there before.
+if ! write_main_menu; then
+	restore_snapshot
+	die "could not write extlinux.conf; the previous menu and boot counter state are unchanged"
+fi
+[ "$DRY_RUN" -eq 1 ] || sync
+
+if [ $TRIAL -eq 1 ]; then
+	if [ $NEWLY_ARMED -eq 1 ]; then
+		log "armed the boot counter: $NEWEST is on trial, U-Boot falls back to ${FALLBACK:-the fallback menu} after $(fw_get bootlimit) failed boots"
+	fi
+	# A kernel just installed (or rebuilt) on trial needs a reboot, armed now or by --replacing.
+	if [ $NEWLY_ARMED -eq 1 ] || [ "$INSTALLED" = "$NEWEST" ]; then signal_reboot; fi
+else
+	# The menu now defaults to the known-good kernel; only now drop a previous trial and its counter
+	# (a power cut before this leaves the known-good default with an armed counter, which is safe).
+	if [ -r "$FW_ENV_CONFIG" ] && fw_env_usable 2>/dev/null; then
+		ua=$(fw_get upgrade_available)
+		if [ -n "$ua" ] && [ "$ua" != 0 ]; then
+			fw_set upgrade_available 0 bootcount 0 || true
+		fi
+	fi
+	[ -z "$TRIAL_STATE" ] || write_state trial-kernel ""
+	if [ $UNARMED -eq 1 ]; then
+		warn "NEW KERNEL $NEWEST IS NOT THE BOOT DEFAULT: $UNARMED_WHY."
+		warn "  The known-good kernel $FALLBACK stays the default; $NEWEST is only in the menu ('newest')."
+		warn "  draco-boot-confirm runs this again after every healthy boot. An environment written by an"
+		warn "  older U-Boot is fixed with 'sudo draco-update-uboot --reset-env --yes' (and a reboot)."
+	fi
+fi
+# Kernels that lost their confirmation: only now, with no menu defaulting to them any more.
+if [ ${#DROP[@]} -gt 0 ] && [ -n "$(conf_entries | awk '{print $1}' | grep -xF -f <(printf '%s\n' "${DROP[@]}") || true)" ]; then
+	DROPPED=("${DROP[@]}"); DROP=()
+	write_state confirmed-kernels "$(conf_content "${DROPPED[@]}")"
+fi
+# --installed after --replacing is done with the record.
+if [ -n "$INSTALLED" ] && [ "${REPLACE_STATE%% *}" = "$INSTALLED" ]; then write_state replacing ""; fi
+
+log "kernels: ${KERNELS[*]}; default $DEFAULT$([ $TRIAL -eq 1 ] && echo ' (trial)'); known-good ${GOOD:-none}; fallback ${FALLBACK:-none}${PREV_GOOD:+; previous known-good $PREV_GOOD}${PREVIOUS:+; previous $PREVIOUS}$([ $UNARMED -eq 1 ] && echo "; not armed: $NEWEST")${BAD[*]:+; failed: ${BAD[*]}}"
+
+# ---- never let (unattended) autoremove delete these kernels ----
+# The known-good kernel, the previous known-good kernel and the kernel on trial. Written as
+# *.dpkg-tmp first: apt ignores that suffix (Dir::Ignore-Files-Silently).
+PROTECT=$(printf '%s\n' "$FALLBACK" "$PREV_GOOD" "$([ $TRIAL -eq 1 ] && echo "$DEFAULT")" | awk 'NF && !seen[$0]++')
+{
+	echo "// Generated by draco-update-boot: never autoremove the known-good kernel, the previous"
+	echo "// known-good kernel, or the kernel on trial."
+	echo "APT::NeverAutoRemove {"
+	for k in $PROTECT; do
+		printf '\t"^linux-image-%s$";\n' "$(printf '%s' "$k" | sed 's/[.+]/\\&/g')"
+	done
+	echo "};"
+} > "$TMPDIR_/keep-kernels"
+if [ -f "$KEEP_KERNELS" ] && cmp -s "$TMPDIR_/keep-kernels" "$KEEP_KERNELS"; then
+	vlog "unchanged: ${KEEP_KERNELS#"$SYSROOT"}"
+elif [ "$DRY_RUN" -eq 1 ]; then
+	echo "----- would write ${KEEP_KERNELS#"$SYSROOT"} -----"; cat "$TMPDIR_/keep-kernels"
+else
+	mkdir -p "$(dirname "$KEEP_KERNELS")"
+	cat "$TMPDIR_/keep-kernels" > "$KEEP_KERNELS.dpkg-tmp"
+	chmod 0644 "$KEEP_KERNELS.dpkg-tmp"
+	mv -f "$KEEP_KERNELS.dpkg-tmp" "$KEEP_KERNELS"
+	crash_point
+	log "wrote ${KEEP_KERNELS#"$SYSROOT"} (protects: $(echo $PROTECT))"
+fi
+
+if [ ${#DTB_FAIL[@]} -gt 0 ]; then
+	die "device tree installation failed for: ${DTB_FAIL[*]} (not offered in the menus)"
+fi
+exit 0

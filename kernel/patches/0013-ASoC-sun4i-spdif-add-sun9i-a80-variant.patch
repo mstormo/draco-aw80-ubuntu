@@ -1,0 +1,59 @@
+From 4c6182cd1e159570807569043ea8e6fd0b8c5923 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 06:08:53 +0000
+Subject: [PATCH 13/33] ASoC: sun4i-spdif: add sun9i-a80 variant
+
+The A80's S/PDIF block is the same IP as the A83T's and the H3's: the BSP
+groups SUN9IW1 with SUN8IW6 and SUN8IW7 for every register layout
+difference, which here means the TX FIFO at 0x20 rather than 0x0c. Unlike
+the H3 the BSP drives the module clock at 24.576 MHz directly, so the
+multiplier is 1.
+
+Tested on a Tronsmart Draco AW80 Telos: the card registers, and a
+speaker-test run at 48 kHz S16_LE plays a full period with no underruns
+while pll-audio moves to 122.88 MHz and the spdif clock to exactly
+24.576 MHz. Whether a bitstream reaches a receiver has not been checked -
+that needs an instrument at the board.
+---
+ sound/soc/sunxi/sun4i-spdif.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/sound/soc/sunxi/sun4i-spdif.c b/sound/soc/sunxi/sun4i-spdif.c
+index 65de03ca3..db8aa34ec 100644
+--- a/sound/soc/sunxi/sun4i-spdif.c
++++ b/sound/soc/sunxi/sun4i-spdif.c
+@@ -561,6 +561,20 @@ static const struct sun4i_spdif_quirks sun6i_a31_spdif_quirks = {
+ 	.mclk_multiplier = 1,
+ };
+ 
++/*
++ * The A80's S/PDIF block is undocumented in the public manual, but the
++ * BSP groups it with the A83T and H3 for every register-layout
++ * difference: TX FIFO at 0x20, and bit 31 of FCTL is HUBEN rather than
++ * FIFOSRC. Unlike the H3 the BSP drives the module clock at 24.576 MHz
++ * directly, so the multiplier is 1.
++ */
++static const struct sun4i_spdif_quirks sun9i_a80_spdif_quirks = {
++	.reg_dac_txdata	= SUN8I_SPDIF_TXFIFO,
++	.val_fctl_ftx   = SUN4I_SPDIF_FCTL_FTX,
++	.has_reset	= true,
++	.mclk_multiplier = 1,
++};
++
+ static const struct sun4i_spdif_quirks sun8i_h3_spdif_quirks = {
+ 	.reg_dac_txdata	= SUN8I_SPDIF_TXFIFO,
+ 	.val_fctl_ftx   = SUN4I_SPDIF_FCTL_FTX,
+@@ -596,6 +610,10 @@ static const struct of_device_id sun4i_spdif_of_match[] = {
+ 		.compatible = "allwinner,sun8i-h3-spdif",
+ 		.data = &sun8i_h3_spdif_quirks,
+ 	},
++	{
++		.compatible = "allwinner,sun9i-a80-spdif",
++		.data = &sun9i_a80_spdif_quirks,
++	},
+ 	{
+ 		.compatible = "allwinner,sun50i-h6-spdif",
+ 		.data = &sun50i_h6_spdif_quirks,
+-- 
+2.56.0
+

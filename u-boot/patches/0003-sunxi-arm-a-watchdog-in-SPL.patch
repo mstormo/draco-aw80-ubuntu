@@ -1,0 +1,134 @@
+From d4fbaa42f758454482fd635d11b8453a2c1b1a13 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Fri, 28 Aug 2026 17:12:58 +0000
+Subject: [PATCH 1/2] sunxi: arm a watchdog in SPL
+
+Every recovery mechanism these boards have - the watchdog under Linux, a
+bootloader fallback entry, a rescue card - assumes the SoC reached U-Boot
+proper. A hang in SPL is dead until somebody power-cycles it, which is a
+problem on any board without remote power control.
+
+That is not hypothetical here. On a Tronsmart Draco AW80 Telos, one boot in
+68 initialised DRAM and then emitted two garbage characters instead of
+"Trying to boot from MMC2", and stayed dead until it was physically
+power-cycled.
+
+There is no driver model in SPL on these SoCs, so SPL_WATCHDOG has no uclass
+to drive. This open-codes the sun6i register sequence from
+drivers/watchdog/sunxi_wdt.c instead, which is three writes, and runs it as
+the first thing sunxi_board_init() does - before DRAM init, the stage that
+had already come up when the observed hang happened.
+
+The handoff needs nothing else: U-Boot proper adopts the same instance
+through the WDT uclass a couple of seconds later, and Linux stops it in
+sunxi_wdt_probe() before registering the device.
+
+Default off. The base address is configurable and defaults to the watchdog in
+the always-on R/CPUS domain, which is clocked from the 24 MHz oscillator and
+needs no gate or reset released first.
+
+Tested on a Draco AW80: SPL grows 16 bytes, the disassembly shows the three
+writes ahead of sunxi_dram_init(), and the board boots reliably across
+repeated cycles with U-Boot proper reporting both watchdog instances started.
+---
+ arch/arm/mach-sunxi/Kconfig | 27 ++++++++++++++++++++++++
+ board/sunxi/board.c         | 41 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 68 insertions(+)
+
+diff --git a/arch/arm/mach-sunxi/Kconfig b/arch/arm/mach-sunxi/Kconfig
+index c96a6642..e53540f4 100644
+--- a/arch/arm/mach-sunxi/Kconfig
++++ b/arch/arm/mach-sunxi/Kconfig
+@@ -893,6 +893,33 @@ config SYS_BOARD
+ config SYS_SOC
+ 	default "sunxi"
+ 
++config SPL_SUNXI_EARLY_WATCHDOG
++	bool "Arm a watchdog in SPL"
++	depends on SPL
++	help
++	  Arm the watchdog as the first thing SPL does, before DRAM init, so a
++	  hang in SPL itself resets the board.
++
++	  Every other recovery mechanism - the watchdog under Linux, a
++	  bootloader fallback entry, a rescue card - assumes the SoC reached
++	  U-Boot proper. A board that hangs in SPL is dead until somebody
++	  power-cycles it, which is a problem on any board with no remote power
++	  control.
++
++	  There is no driver model in SPL on these SoCs, so this open-codes the
++	  register sequence from drivers/watchdog/sunxi_wdt.c. U-Boot proper
++	  then adopts the same instance through the WDT uclass, and Linux stops
++	  it in sunxi_wdt_probe(), so nothing else is needed to hand it over.
++
++config SPL_SUNXI_EARLY_WATCHDOG_BASE
++	hex "Base address of the watchdog SPL arms"
++	depends on SPL_SUNXI_EARLY_WATCHDOG
++	default 0x08001000
++	help
++	  Which watchdog instance to arm. The default is the one in the
++	  always-on R/CPUS domain, which is clocked from the 24 MHz oscillator
++	  and needs no gate or reset released before use.
++
+ config SUNXI_MINIMUM_DRAM_MB
+ 	int "minimum DRAM size"
+ 	default 32 if MACH_SUNIV
+diff --git a/board/sunxi/board.c b/board/sunxi/board.c
+index 3d1afec7..88077ece 100644
+--- a/board/sunxi/board.c
++++ b/board/sunxi/board.c
+@@ -571,10 +571,51 @@ static void status_led_init(void)
+ #endif
+ }
+ 
++#ifdef CONFIG_SPL_SUNXI_EARLY_WATCHDOG
++/*
++ * Arm a watchdog before anything else SPL does.
++ *
++ * The register sequence is the sun6i one from drivers/watchdog/sunxi_wdt.c,
++ * open-coded because there is no driver model in SPL here. U-Boot proper
++ * adopts the same instance through the WDT uclass a couple of seconds later,
++ * and Linux stops it in sunxi_wdt_probe(), so the handoff needs nothing.
++ */
++#define SUNXI_SPL_WDT_CTRL		0x10
++#define SUNXI_SPL_WDT_CFG		0x14
++#define SUNXI_SPL_WDT_MODE		0x18
++#define SUNXI_SPL_WDT_CTRL_RELOAD	((1 << 0) | (0x0a57 << 1))
++#define SUNXI_SPL_WDT_MODE_EN		BIT(0)
++#define SUNXI_SPL_WDT_TIMEOUT_16S	0xb	/* wdt_timeout_map[16] */
++
++static void sunxi_spl_watchdog_start(void)
++{
++	void *base = (void *)CONFIG_SPL_SUNXI_EARLY_WATCHDOG_BASE;
++	u32 val;
++
++	/* reset the whole system rather than raising an interrupt */
++	val = readl(base + SUNXI_SPL_WDT_CFG);
++	val = (val & ~0x3) | 0x1;
++	writel(val, base + SUNXI_SPL_WDT_CFG);
++
++	/* longest interval the block offers, and enable */
++	val = readl(base + SUNXI_SPL_WDT_MODE);
++	val &= ~(0xf << 4);
++	val |= SUNXI_SPL_WDT_TIMEOUT_16S << 4;
++	val |= SUNXI_SPL_WDT_MODE_EN;
++	writel(val, base + SUNXI_SPL_WDT_MODE);
++
++	writel(SUNXI_SPL_WDT_CTRL_RELOAD, base + SUNXI_SPL_WDT_CTRL);
++}
++#endif
++
+ void sunxi_board_init(void)
+ {
+ 	int power_failed = 0;
+ 
++#ifdef CONFIG_SPL_SUNXI_EARLY_WATCHDOG
++	sunxi_spl_watchdog_start();
++#endif
++
+ 	if (CONFIG_IS_ENABLED(SUNXI_LED_STATUS))
+ 		status_led_init();
+ 
+-- 
+2.53.0
+

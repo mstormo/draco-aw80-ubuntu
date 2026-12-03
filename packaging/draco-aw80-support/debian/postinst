@@ -1,0 +1,32 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+	# Point fw_printenv/fw_setenv at the boot device's U-Boot environment (refuses to guess).
+	# Not in a chroot (image build): draco-fw-env.service does it at boot.
+	if ! systemd-detect-virt --quiet --chroot 2>/dev/null; then
+		/usr/libexec/draco-aw80/fw-env-config || true
+	fi
+	# Generate the boot menus once (a quiet no-op while no kernel is installed). Not fatal.
+	if ! /usr/sbin/draco-update-boot; then
+		echo "draco-aw80-support: draco-update-boot failed; the boot menus were not regenerated" >&2
+	fi
+	# Nightly unattended upgrades: enable apt's timers on first install (and when upgrading from a
+	# version without them). A timer the admin masked stays masked.
+	if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.2.0~; then
+		for t in apt-daily.timer apt-daily-upgrade.timer; do
+			if [ "$(systemctl is-enabled "$t" 2>/dev/null || true)" = masked ]; then
+				echo "draco-aw80-support: $t is masked; leaving it (no unattended upgrades until it is unmasked)" >&2
+			else
+				systemctl enable "$t" >/dev/null 2>&1 || echo "draco-aw80-support: could not enable $t" >&2
+			fi
+		done
+	fi
+	if [ -d /run/udev ] && command -v udevadm >/dev/null; then
+		udevadm control --reload-rules || true
+	fi
+fi
+
+#DEBHELPER#
+
+exit 0

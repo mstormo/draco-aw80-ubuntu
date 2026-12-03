@@ -1,0 +1,49 @@
+name: lint
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 15
+    steps:
+      - name: Install tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends ca-certificates git shellcheck python3
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: List the shell scripts
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # *.sh, the package's sbin/ and libexec/ tools, and anything else with a sh/bash shebang
+          git ls-files -z | while IFS= read -r -d '' f; do
+            case $f in
+              *.sh|packaging/*/sbin/*|packaging/*/libexec/*) echo "$f" ;;
+              *) first=; IFS= read -r -n 200 first < "$f" || true
+                 if [[ $first =~ ^\#!.*[/\ ](ba)?sh([[:space:]]|$) ]]; then echo "$f"; fi ;;
+            esac
+          done | sort -u > "$RUNNER_TEMP/scripts"
+          cat "$RUNNER_TEMP/scripts"
+      - name: bash -n
+        run: |
+          rc=0
+          while IFS= read -r f; do bash -n "$f" || { echo "::error file=$f::bash -n failed"; rc=1; }; done < "$RUNNER_TEMP/scripts"
+          python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])" apt/repo-index.py || rc=1
+          exit $rc
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          mapfile -t scripts < "$RUNNER_TEMP/scripts"
+          shellcheck --severity=warning --format=gcc "${scripts[@]}"
+      - name: draco-aw80-support tests
+        run: packaging/draco-aw80-support/tests/run-tests.sh

@@ -1,0 +1,161 @@
+From 19ffefb1d7b5c9287ea3a70fc7a7efbd18ac0979 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tiago=20=C3=81gueda?= <tiago.agueda@tiagoagueda.com>
+Date: Thu, 27 Aug 2026 23:42:15 +0000
+Subject: [PATCH 01/33] clk: sunxi-ng: sun9i-a80: add USB OTG PHY gate and CPU
+ PLL notifier
+
+Two additions needed to bring up USB 3.0 and the second CPU cluster on
+the A80.
+
+The USB OTG PHY clock is a plain gate on HOSC at USB_CFG; the BSP calls
+it "usbotgphy". The USB 3.0 PHY block does not come out of reset without
+it.
+
+The CPU cluster PLLs cannot be reclocked while a cluster is running from
+them. Add a notifier that parks the cluster on the 24 MHz oscillator for
+the duration of a rate change and restores the original parent
+afterwards.
+---
+ drivers/clk/sunxi-ng/ccu-sun9i-a80.c      | 61 ++++++++++++++++++++++-
+ drivers/clk/sunxi-ng/ccu-sun9i-a80.h      |  2 +-
+ include/dt-bindings/clock/sun9i-a80-ccu.h |  2 +
+ 3 files changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/sunxi-ng/ccu-sun9i-a80.c b/drivers/clk/sunxi-ng/ccu-sun9i-a80.c
+index 337751998..f5beb32ae 100644
+--- a/drivers/clk/sunxi-ng/ccu-sun9i-a80.c
++++ b/drivers/clk/sunxi-ng/ccu-sun9i-a80.c
+@@ -14,6 +14,8 @@
+ #include "ccu_div.h"
+ #include "ccu_gate.h"
+ #include "ccu_mp.h"
++#include "ccu_mult.h"
++#include "ccu_mux.h"
+ #include "ccu_nkmp.h"
+ #include "ccu_nm.h"
+ #include "ccu_phase.h"
+@@ -741,6 +743,13 @@ static SUNXI_CCU_GATE(bus_spi2_clk,	"bus-spi2",	"ahb0",
+ static SUNXI_CCU_GATE(bus_spi3_clk,	"bus-spi3",	"ahb0",
+ 		      0x580, BIT(23), 0);
+ 
++/*
++ * USB OTG PHY clock. The A80 BSP calls this "usbotgphy"; it is a plain
++ * gate on HOSC at USB_CFG, and is required by the USB 3.0 PHY block.
++ */
++static SUNXI_CCU_GATE(usb_otg_phy_clk,	"usb-otg-phy",	"osc24M",
++		      0x450, BIT(31), 0);
++
+ /* AHB1 bus gates */
+ static SUNXI_CCU_GATE(bus_otg_clk,	"bus-otg",	"ahb1",
+ 		      0x584, BIT(0), 0);
+@@ -922,6 +931,7 @@ static struct ccu_common *sun9i_a80_ccu_clks[] = {
+ 	&bus_spi3_clk.common,
+ 
+ 	/* AHB1 bus gates */
++	&usb_otg_phy_clk.common,
+ 	&bus_otg_clk.common,
+ 	&bus_usb_clk.common,
+ 	&bus_gmac_clk.common,
+@@ -1067,6 +1077,7 @@ static struct clk_hw_onecell_data sun9i_a80_hw_clks = {
+ 		[CLK_BUS_SPI3]		= &bus_spi3_clk.common.hw,
+ 
+ 		[CLK_BUS_OTG]		= &bus_otg_clk.common.hw,
++		[CLK_USB_OTG_PHY]	= &usb_otg_phy_clk.common.hw,
+ 		[CLK_BUS_USB]		= &bus_usb_clk.common.hw,
+ 		[CLK_BUS_GMAC]		= &bus_gmac_clk.common.hw,
+ 		[CLK_BUS_MSGBOX]	= &bus_msgbox_clk.common.hw,
+@@ -1211,9 +1222,43 @@ static void sun9i_a80_cpu_pll_fixup(void __iomem *reg)
+ 	writel(val, reg);
+ }
+ 
++/*
++ * The CPU cluster PLLs cannot be reclocked while a cluster is running from
++ * them.  Park the cluster on the 24 MHz oscillator (mux parent 0) for the
++ * duration of the rate change, then restore the original parent.
++ */
++static struct ccu_pll_nb sun9i_a80_pll_c0cpux_nb = {
++	.common	= &pll_c0cpux_clk.common,
++	/* copy from pll_c0cpux_clk */
++	.enable	= BIT(31),
++	.lock	= BIT(0),
++};
++
++static struct ccu_pll_nb sun9i_a80_pll_c1cpux_nb = {
++	.common	= &pll_c1cpux_clk.common,
++	/* copy from pll_c1cpux_clk */
++	.enable	= BIT(31),
++	.lock	= BIT(1),
++};
++
++static struct ccu_mux_nb sun9i_a80_c0cpux_nb = {
++	.common		= &c0cpux_clk.common,
++	.cm		= &c0cpux_clk.mux,
++	.delay_us	= 1, /* > 8 clock cycles at 24 MHz */
++	.bypass_index	= 0, /* index of 24 MHz oscillator */
++};
++
++static struct ccu_mux_nb sun9i_a80_c1cpux_nb = {
++	.common		= &c1cpux_clk.common,
++	.cm		= &c1cpux_clk.mux,
++	.delay_us	= 1, /* > 8 clock cycles at 24 MHz */
++	.bypass_index	= 0, /* index of 24 MHz oscillator */
++};
++
+ static int sun9i_a80_ccu_probe(struct platform_device *pdev)
+ {
+ 	void __iomem *reg;
++	int ret;
+ 	u32 val;
+ 
+ 	reg = devm_platform_ioremap_resource(pdev, 0);
+@@ -1229,7 +1274,21 @@ static int sun9i_a80_ccu_probe(struct platform_device *pdev)
+ 	sun9i_a80_cpu_pll_fixup(reg + SUN9I_A80_PLL_C0CPUX_REG);
+ 	sun9i_a80_cpu_pll_fixup(reg + SUN9I_A80_PLL_C1CPUX_REG);
+ 
+-	return devm_sunxi_ccu_probe(&pdev->dev, reg, &sun9i_a80_ccu_desc);
++	ret = devm_sunxi_ccu_probe(&pdev->dev, reg, &sun9i_a80_ccu_desc);
++	if (ret)
++		return ret;
++
++	/* Gate then ungate the cluster PLLs after any rate change */
++	ccu_pll_notifier_register(&sun9i_a80_pll_c0cpux_nb);
++	ccu_pll_notifier_register(&sun9i_a80_pll_c1cpux_nb);
++
++	/* Reparent the clusters to osc24M during cluster PLL rate changes */
++	ccu_mux_notifier_register(pll_c0cpux_clk.common.hw.clk,
++				  &sun9i_a80_c0cpux_nb);
++	ccu_mux_notifier_register(pll_c1cpux_clk.common.hw.clk,
++				  &sun9i_a80_c1cpux_nb);
++
++	return 0;
+ }
+ 
+ static const struct of_device_id sun9i_a80_ccu_ids[] = {
+diff --git a/drivers/clk/sunxi-ng/ccu-sun9i-a80.h b/drivers/clk/sunxi-ng/ccu-sun9i-a80.h
+index 8377b6da0..69f2d0d9a 100644
+--- a/drivers/clk/sunxi-ng/ccu-sun9i-a80.h
++++ b/drivers/clk/sunxi-ng/ccu-sun9i-a80.h
+@@ -43,6 +43,6 @@
+ 
+ /* module clocks and bus gates exported */
+ 
+-#define CLK_NUMBER		(CLK_BUS_UART5 + 1)
++#define CLK_NUMBER		(CLK_USB_OTG_PHY + 1)
+ 
+ #endif /* _CCU_SUN9I_A80_H_ */
+diff --git a/include/dt-bindings/clock/sun9i-a80-ccu.h b/include/dt-bindings/clock/sun9i-a80-ccu.h
+index 6ea1492a7..f5e45d76f 100644
+--- a/include/dt-bindings/clock/sun9i-a80-ccu.h
++++ b/include/dt-bindings/clock/sun9i-a80-ccu.h
+@@ -159,4 +159,6 @@
+ #define CLK_BUS_UART4		128
+ #define CLK_BUS_UART5		129
+ 
++#define CLK_USB_OTG_PHY		130
++
+ #endif /* _DT_BINDINGS_CLOCK_SUN9I_A80_CCU_H_ */
+
+base-commit: 70d93713221b617bdb0f55289ffb52b99f2038cf
+-- 
+2.56.0
+
