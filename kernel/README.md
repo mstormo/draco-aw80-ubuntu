@@ -34,6 +34,14 @@ An amd64 Ubuntu 26.04 host, or an `ubuntu:26.04` container:
 sudo apt-get install -y --no-install-recommends $(grep -v '^#' kernel/deps.txt)
 ```
 
+`build.sh` first runs a preflight check of every tool, header and library it needs. It looks for
+`gawk`, `bc`, `flex`, `bison`, `cpio`, `kmod`, `rsync`, `python3`, `zstd`, the armhf cross gcc
+and binutils, `dpkg-dev` and `debhelper`, and for the `libelf`/`libdw`/`libssl` headers, the
+armhf C library and `python3-lxml`. If anything is missing it stops within a second and names the
+package, instead of failing an hour into the compile. `kernel/build.sh --check-deps` runs only this
+check. `gawk` is required: the kernel calls it by name for `modules.builtin.ranges` at the end of
+the vmlinux link, and Ubuntu's default `mawk` does not work there.
+
 Inside a container, run the build as root. `build.sh` passes `safe.directory` for its own source
 cache, so a cache owned by another uid still works. Network access is needed only for the first
 fetch of a tag from `git.launchpad.net`, and for `latest-tag.sh`.
@@ -42,9 +50,10 @@ fetch of a tag from `git.launchpad.net`, and for `latest-tag.sh`.
 
 ```
 kernel/build.sh [--tag TAG] [--draco-rev N] [--out DIR] [--jobs N] [--src DIR]
-                [--work DIR] [--base-config FILE] [--config-only]
+                [--work DIR] [--base-config FILE] [--config-only] [--check-deps]
 ```
 
+0. **Preflight.** All build dependencies are checked; see [Requirements](#requirements).
 1. **Source.** `--src` (default `build/cache/kernel/linux-resolute`) is a git checkout that is
    reused across runs. The tag is fetched with `git fetch --depth 1` from
    `https://git.launchpad.net/~ubuntu-kernel/ubuntu/+source/linux/+git/resolute`, only if it is
@@ -194,4 +203,6 @@ on the make command line, not stored in `.config`:
 | `build-meta.sh --kernelrelease 7.0.14-46-draco1 --version 7.0.14-46.46+draco1` | `linux-image-draco_7.0.14-46.46+draco1_armhf.deb`, `Depends: linux-image-7.0.14-46-draco1 (= 7.0.14-46.46+draco1)`. A mismatched pair (`-draco2` with `+draco1`) and the old `-draco` form are refused |
 | `bash -n` and `shellcheck` 0.11.0 on `build.sh`, `build-meta.sh`, `latest-tag.sh` | clean |
 
-The container check stopped after the config stage. A full compile inside the container was not run.
+| full build in a clean `ubuntu:26.04` container (on the 32-core host) with exactly `deps.txt` installed: `build.sh --check-deps`, then `build.sh --tag Ubuntu-7.0.0-44.44 --draco-rev 1 --jobs 32` | exit 0 in 1040 s, and the compile took 17 min. It passes `GEN modules.builtin.ranges` (that file is in the package). It produced `linux-image-7.0.14-44-draco1_7.0.14-44.44+draco1_armhf.deb` (100,218,818 B, DTB under `/usr/lib/linux-image-7.0.14-44-draco1/`) and `linux-image-draco` with `Depends: linux-image-7.0.14-44-draco1 (= 7.0.14-44.44+draco1)`. Its `.config` differs from the host build's only in `RUSTC_*` probe symbols |
+| preflight in a bare `ubuntu:26.04` container | fails in 0.02 s and lists the 22 missing tools with their packages |
+| preflight with `deps.txt` minus `gawk` (only `mawk` present, as in the failed CI run) | fails at once: `gawk (package gawk)` |

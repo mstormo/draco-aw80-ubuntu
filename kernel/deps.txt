@@ -13,6 +13,7 @@ dpkg-dev
 dwarves
 fakeroot
 flex
+gawk
 gcc-arm-linux-gnueabihf
 git
 gzip

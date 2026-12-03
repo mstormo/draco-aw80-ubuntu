@@ -27,6 +27,7 @@ SRC_DIR="$REPO_DIR/build/cache/kernel/linux-resolute"
 WORK_DIR="$REPO_DIR/build/cache/kernel/work"
 BASE_CONFIG=""
 CONFIG_ONLY=0
+CHECK_DEPS_ONLY=0
 
 usage() {
 	cat <<'EOF'
@@ -41,6 +42,7 @@ usage: kernel/build.sh [options]
   --base-config FILE   use FILE as the Ubuntu armhf generic config instead of exporting it
                        from the tag's debian.master/config/annotations
   --config-only        stop after the config has been generated and verified
+  --check-deps         only check that every build dependency is installed (runs first anyway)
   -h, --help           this text
 
 Environment: DEBFULLNAME / DEBEMAIL set the package Maintainer field.
@@ -61,6 +63,7 @@ while [ $# -gt 0 ]; do
 	--work) need_arg "$@"; WORK_DIR=$2; shift 2 ;;
 	--base-config) need_arg "$@"; BASE_CONFIG=$2; shift 2 ;;
 	--config-only) CONFIG_ONLY=1; shift ;;
+	--check-deps) CHECK_DEPS_ONLY=1; shift ;;
 	-h|--help) usage; exit 0 ;;
 	*) usage >&2; die "unknown argument: $1" ;;
 	esac
@@ -69,13 +72,54 @@ done
 [[ $DRACO_REV =~ ^[1-9][0-9]*$ ]] || die "--draco-rev must be a positive integer (got '$DRACO_REV')"
 [[ $JOBS =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive integer (got '$JOBS')"
 
-# --- tools ------------------------------------------------------------------------------------
-missing=()
-for tool in git make gcc arm-linux-gnueabihf-gcc bc bison flex python3 perl openssl rsync kmod \
-	cpio dpkg-deb dpkg-buildpackage dpkg-architecture dh fakeroot awk sha256sum; do
-	command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-done
-[ ${#missing[@]} -eq 0 ] || die "missing tools: ${missing[*]} (install the packages in kernel/deps.txt)"
+# --- 0. preflight: every host tool, header and library the build needs ------------------------
+# A missing tool must fail here, in seconds, not an hour into the compile (gawk, for example, is
+# first needed by `GEN modules.builtin.ranges` at the very end of vmlinux; mawk does not work there).
+preflight() {
+	local -a missing=()
+	local tool pkg hdr
+	# tool:package (package = what to install on Ubuntu 26.04; all are in kernel/deps.txt)
+	local -a tools=(
+		git:git make:make gcc:gcc perl:perl python3:python3 sha256sum:coreutils
+		arm-linux-gnueabihf-gcc:gcc-arm-linux-gnueabihf arm-linux-gnueabihf-ld:binutils-arm-linux-gnueabihf
+		bc:bc bison:bison flex:flex gawk:gawk openssl:openssl rsync:rsync depmod:kmod cpio:cpio
+		tar:tar gzip:gzip xz:xz-utils zstd:zstd
+		dpkg-deb:dpkg dpkg-buildpackage:dpkg-dev dpkg-architecture:dpkg-dev dpkg-source:dpkg-dev
+		dh:debhelper fakeroot:fakeroot pahole:dwarves
+	)
+	for tool in "${tools[@]}"; do
+		pkg=${tool#*:}
+		tool=${tool%%:*}
+		command -v "$tool" >/dev/null 2>&1 || missing+=("$tool (package $pkg)")
+	done
+	# Host headers for the kernel's own build tools (objtool, sign-file, extract-cert, ...).
+	for hdr in gelf.h:libelf-dev elfutils/libdw.h:libdw-dev openssl/opensslv.h:libssl-dev; do
+		pkg=${hdr#*:}
+		hdr=${hdr%%:*}
+		if command -v gcc >/dev/null 2>&1 &&
+			! printf '#include <%s>\n' "$hdr" | gcc -E -x c - >/dev/null 2>&1; then
+			missing+=("<$hdr> (package $pkg)")
+		fi
+	done
+	# The armhf C library: without it Kconfig sees CC_CAN_LINK=n and the config differs from the
+	# verified one.
+	if command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1 &&
+		[[ $(arm-linux-gnueabihf-gcc -print-file-name=crt1.o) != /* ]]; then
+		missing+=("armhf crt1.o (package libc6-dev-armhf-cross)")
+	fi
+	# Kconfig probes for lxml (DRM_MSM_VALIDATE_XML); keep the config the same on every host.
+	if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import lxml' >/dev/null 2>&1; then
+		missing+=("python3 lxml (package python3-lxml)")
+	fi
+	if [ ${#missing[@]} -gt 0 ]; then
+		printf 'build.sh: missing build dependencies:\n' >&2
+		printf '  - %s\n' "${missing[@]}" >&2
+		die "install them with: apt-get install --no-install-recommends \$(grep -v '^#' kernel/deps.txt)"
+	fi
+	echo "Preflight: all build dependencies present."
+}
+preflight
+[ "$CHECK_DEPS_ONLY" -eq 0 ] || exit 0
 
 if [ -z "$TAG" ]; then
 	TAG=$("$KERNEL_DIR/latest-tag.sh")
