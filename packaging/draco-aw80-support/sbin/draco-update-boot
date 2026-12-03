@@ -57,6 +57,9 @@ log() { echo "$PROG: $*" >&2; }
 warn() { echo "$PROG: warning: $*" >&2; }
 die() { echo "$PROG: error: $*" >&2; exit 1; }
 vlog() { [ "$VERBOSE" -eq 0 ] || log "$@"; }
+# Test hook: make writes to paths matching this glob fail (works for root, unlike permissions).
+# shellcheck disable=SC2053  # glob matching is the point
+test_fail_write() { [ -n "${DRACO_TEST_FAIL_WRITE:-}" ] && [[ $1 == $DRACO_TEST_FAIL_WRITE ]]; }
 # Test hook: simulate a power cut right after the Nth state-changing write of a test run.
 crash_point() {
 	[ -n "${DRACO_TEST_CRASH_AFTER:-}" ] || return 0
@@ -166,6 +169,7 @@ install_file() {
 		return 0
 	fi
 	# Explicit error checks: this also runs where errexit is suspended (if ! install_file ...).
+	if test_fail_write "$dest"; then warn "test hook: failing the write of ${dest#"$SYSROOT"}"; return 1; fi
 	local tmp
 	mkdir -p "$(dirname "$dest")" || return 1
 	tmp=$(mktemp "$dest.tmp.XXXXXX") || return 1
@@ -364,7 +368,7 @@ for r in "${ALL[@]}"; do
 		if ! cmp -s "$src" "$dst" 2>/dev/null; then
 			if [ "$DRY_RUN" -eq 1 ]; then
 				log "would copy ${src#"$SYSROOT"} -> ${dst#"$SYSROOT"}"
-			elif mkdir -p "$(dirname "$dst")" && cp "$src" "$dst.tmp.$$" && mv -f "$dst.tmp.$$" "$dst"; then
+			elif ! test_fail_write "$dst" && mkdir -p "$(dirname "$dst")" && cp "$src" "$dst.tmp.$$" && mv -f "$dst.tmp.$$" "$dst"; then
 				log "installed ${dst#"$SYSROOT"}"
 			else
 				rm -f "$dst.tmp.$$"

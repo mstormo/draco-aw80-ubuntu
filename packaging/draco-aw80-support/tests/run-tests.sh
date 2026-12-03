@@ -286,11 +286,11 @@ unarmed "no eGON"
 with_uboot
 
 section "menu write fails after arming: counter disarmed again"
-reset_env; mv "$EXT" "$T/ext.save"; mkdir "$EXT"; rm -f "$EXT.bak"
-ub; rc=$?
+reset_env
+DRACO_TEST_FAIL_WRITE="*/extlinux/extlinux.conf" ub; rc=$?
 check '[ $rc -ne 0 ] && grep -q "boot counter disarmed again" "$T/stderr"' "rc=$rc $(cat "$T/stderr")"
 check '[ "$(grep -c "^fw_setenv" "$FAKE_LOG")" -eq 2 ] && grep -q "^fw_setenv upgrade_available 1 bootcount 0" "$FAKE_LOG" && [ "$(fwvar upgrade_available)" = 0 ] && [ ! -e "$ST/trial-kernel" ] && [ ! -e "$RB" ]' "not disarmed: $(cat "$FAKE_LOG")"
-rmdir "$EXT"; mv "$T/ext.save" "$EXT"
+
 
 section "interrupted update (armed, menu still on known-good): not a failed trial, re-armed"
 reset_env; ub
@@ -305,22 +305,20 @@ check '[ "$(default_of "$EXT")" = 7.0.16-60-draco ] && [ "$(fwvar upgrade_availa
 section "N1 on trial, N2 installed, menu write fails: N1 stays armed and the default"
 N1=7.0.16-60-draco; N2=7.0.17-65-draco
 sed -i 's/^bootcount=.*/bootcount=2/' "$FAKE_ENV"; grep -q '^bootcount=' "$FAKE_ENV" || echo bootcount=2 >> "$FAKE_ENV"
-add_kernel $N2; rm -f "$RB" "$RB.pkgs" "$EXT.bak"; mkdir "$EXT.bak"; chmod 555 "$EXT.bak"   # the .bak copy (and so the menu write) fails
+add_kernel $N2; rm -f "$RB" "$RB.pkgs"
 : > "$FAKE_LOG"
-ub --installed $N2; rc=$?
+DRACO_TEST_FAIL_WRITE="*/extlinux/extlinux.conf" ub --installed $N2; rc=$?   # the main menu write fails
 check '[ $rc -ne 0 ] && grep -q "previous menu and boot counter state are unchanged" "$T/stderr"' "rc=$rc $(cat "$T/stderr")"
 check '[ "$(cat "$ST/trial-kernel")" = $N1 ] && [ "$(fwvar upgrade_available)" = 1 ] && [ "$(fwvar bootcount)" = 2 ] && [ "$(default_of "$EXT")" = $N1 ]' "N1 not restored: trial=$(cat "$ST/trial-kernel" 2>/dev/null) ua=$(fwvar upgrade_available) bc=$(fwvar bootcount) default=$(default_of "$EXT")"
 check '[ ! -e "$RB" ] && grep -q "restored the boot counter for the previous trial $N1" "$T/stderr"' "reboot requested or restore not logged"
-chmod 755 "$EXT.bak"; rm -rf "$EXT.bak"
 ub --installed $N2
 check '[ "$(default_of "$EXT")" = $N2 ] && [ "$(cat "$ST/trial-kernel")" = $N2 ] && [ "$(fwvar upgrade_available)" = 1 ] && [ "$(fwvar bootcount)" = 0 ]' "N2 not armed after the retry"
 
 section "trial kernels removed: menu first, then disarm; a menu write failure changes nothing"
 del_kernel $N1; del_kernel $N2
-rm -f "$EXT.bak"; mkdir "$EXT.bak"; chmod 555 "$EXT.bak"; : > "$FAKE_LOG"
-ub; rc=$?
+: > "$FAKE_LOG"
+DRACO_TEST_FAIL_WRITE="*/extlinux/extlinux.conf" ub; rc=$?
 check '[ $rc -ne 0 ] && [ "$(fwvar upgrade_available)" = 1 ] && [ "$(cat "$ST/trial-kernel")" = $N2 ] && [ "$(fw_calls)" -eq 0 ]' "counter/trial changed although the menu was not written: ua=$(fwvar upgrade_available) calls=$(fw_calls)"
-chmod 755 "$EXT.bak"; rm -rf "$EXT.bak"
 ub; rc=$?
 check '[ $rc -eq 0 ] && [ "$(default_of "$EXT")" = 7.0.14-44-draco ] && [ "$(fwvar upgrade_available)" = 0 ] && [ ! -e "$ST/trial-kernel" ]' "removal not completed: default=$(default_of "$EXT") ua=$(fwvar upgrade_available)"
 check '[ "$(grep -n "wrote /boot/extlinux/extlinux.conf" "$T/stderr" | cut -d: -f1)" -lt "$(grep -n "U-Boot env: upgrade_available 0" "$T/stderr" | cut -d: -f1)" ]' "disarmed before the menu was written: $(cat "$T/stderr")"

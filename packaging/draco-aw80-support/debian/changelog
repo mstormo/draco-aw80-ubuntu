@@ -1,3 +1,11 @@
+draco-aw80-support (0.2.6) resolute; urgency=medium
+
+  * Test-only hook DRACO_TEST_FAIL_WRITE=<glob> (inert unless set) makes the
+    menu writes and device tree copies of draco-update-boot fail, so the
+    tests simulate write failures without file permissions (CI runs as root).
+
+ -- Marius Storm-Olsen <mstormo@gmail.com>  Thu, 03 Dec 2026 03:00:00 +0000
+
 draco-aw80-support (0.2.5) resolute; urgency=medium
 
   * boot-confirm confirms only the file hashes recorded by the early boot

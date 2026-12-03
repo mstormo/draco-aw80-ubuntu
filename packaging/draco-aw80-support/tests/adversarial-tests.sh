@@ -89,9 +89,8 @@ section "S9/m8: the known-good kernel's device tree is missing: known-good moves
 setup_good; rm -f "$R/usr/lib/linux-image-$G/$DTB" "$R/boot/dtbs/$G/$DTB"; DRACO_RUNNING_KERNEL=$G ub
 check '[ "$(mdef "$FB")" = $P ] && [ "$(mdef "$EXT")" = $P ] && ! grep -q "vmlinuz-$G" "$EXT"' "$(desc)"
 section "m9: a device tree that cannot be installed fails the hook and the kernel is not offered"
-setup_good; add_k $N; mkdir -p "$R/boot/dtbs/$N"; chmod 555 "$R/boot/dtbs/$N"
-ubrc --installed $N; rc=$?
-chmod 755 "$R/boot/dtbs/$N"
+setup_good; add_k $N
+DRACO_TEST_FAIL_WRITE="*/dtbs/$N/*" ubrc --installed $N; rc=$?
 check '[ $rc -ne 0 ] && grep -q "could not install the device tree of $N" "$T/log" && ! grep -q "$N" "$EXT" && [ "$(ev upgrade_available)" = 0 ]' "rc=$rc $(desc)"
 
 section "S10: fallback boot of G, N installed before boot-confirm: TK is recorded as failed, not N"
@@ -159,9 +158,8 @@ check '[ -e "$RB" ] && [ "$(cat "$RB.pkgs")" = libc6 ]' "another package's reboo
 
 section "A5: menu fallback where draco-update-boot fails: no reboot (no loop under a double fault)"
 setup_trial; strict; printf 'kernel %s\nroute yes\n' $G > "$ST/baseline"
-r=$(boot); FAKE_ENV_INVALID=1 snapshot "$r"; chmod 555 "$R/boot/extlinux"
-FAKE_ENV_INVALID=1 FAKE_FAILED=bad.service confirm_wait "$r"; rc=$?
-chmod 755 "$R/boot/extlinux"
+r=$(boot); FAKE_ENV_INVALID=1 snapshot "$r"
+DRACO_TEST_FAIL_WRITE="*/extlinux/*" FAKE_ENV_INVALID=1 FAKE_FAILED=bad.service confirm_wait "$r"; rc=$?
 check '[ $rc -ne 0 ] && [ "$(reboots)" -eq 0 ] && grep -q "NOT rebooting" "$T/log"' "rc=$rc reboots=$(reboots) $(tail -2 "$T/log")"
 
 section "C1: U-Boot update pending + rebuilt known-good release: nothing is armed, at any crash point"

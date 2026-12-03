@@ -17,6 +17,11 @@ on:
 permissions:
   contents: read
 
+# Container jobs would run `run:` steps with sh; every step here is written for bash.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     runs-on: ubuntu-latest
