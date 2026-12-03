@@ -189,6 +189,9 @@ U-Boot boots the known-good kernel after 3 failed boots, and a trial kernel that
 - [docs/gpu-and-video.md](docs/gpu-and-video.md) display, GPU and video decode
 - [docs/DESIGN.md](docs/DESIGN.md) interfaces between the repository parts
 
+See [docs/hardware-test-results.md](docs/hardware-test-results.md) for the update and fallback tests
+run on a real board.
+
 ## Credits
 
 - [github.com/tiagoagueda/a80](https://github.com/tiagoagueda/a80): the mainline Allwinner A80 work for this
