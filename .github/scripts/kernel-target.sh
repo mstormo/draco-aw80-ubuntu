@@ -46,8 +46,21 @@ fi
 ABI=${BASH_REMATCH[2]}
 UPLOAD=${BASH_REMATCH[3]}
 
-makefile=$(curl -fsSL --retry 3 --max-time 60 "${GIT_URL%/}/plain/Makefile?h=$TAG") ||
-	die "could not read the Makefile of $TAG from $GIT_URL"
+# The cgit web view is the quick path but returns HTTP 500 during Launchpad hiccups; the git
+# protocol is a separate service, so fall back to a shallow fetch of just the tag.
+makefile_via_git() {
+	local d rc=0
+	d=$(mktemp -d)
+	git -C "$d" init -q &&
+		timeout 300 git -C "$d" fetch -q --depth 1 "$GIT_URL" "refs/tags/$TAG" &&
+		timeout 120 git -C "$d" show FETCH_HEAD:Makefile || rc=$?
+	rm -rf "$d"
+	return $rc
+}
+makefile=$(curl -fsSL --retry 5 --retry-delay 10 --max-time 60 "${GIT_URL%/}/plain/Makefile?h=$TAG") || {
+	echo "kernel-target.sh: cgit failed, reading the Makefile over git instead" >&2
+	makefile=$(makefile_via_git)
+} || die "could not read the Makefile of $TAG from $GIT_URL (cgit and git both failed)"
 field() { printf '%s\n' "$makefile" | sed -n "s/^$1 = *\\([0-9]*\\)\$/\\1/p" | head -n 1; }
 MV="$(field VERSION).$(field PATCHLEVEL).$(field SUBLEVEL)"
 [[ $MV =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "could not parse the Makefile version of $TAG (got '$MV')"
