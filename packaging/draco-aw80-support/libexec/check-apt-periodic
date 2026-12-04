@@ -1,0 +1,34 @@
+#!/bin/sh
+# check-apt-periodic - warn loudly if APT's effective configuration switches off the nightly
+# package list refresh or the unattended upgrade, unless the admin opted out in 99draco-local.
+#
+# Uses "apt-config shell", so it sees exactly what apt and unattended-upgrades see (APT_CONFIG is
+# honoured, which the tests use). Never edits any file. Exit status: 0 = enabled or opted out,
+# 1 = switched off (warning printed), 2 = apt-config not available.
+set -u
+PROG=draco-check-apt-periodic
+
+command -v apt-config >/dev/null 2>&1 || { echo "$PROG: apt-config not found; not checked" >&2; exit 2; }
+eval "$(apt-config shell UPL APT::Periodic::Update-Package-Lists UU APT::Periodic::Unattended-Upgrade \
+	PARTS Dir::Etc::Parts/d MAIN Dir::Etc::Main/f)"
+UPL=${UPL:-0}; UU=${UU:-0}
+case $UPL in 0|'') upl_off=1 ;; *) upl_off=0 ;; esac
+case $UU in 0|'') uu_off=1 ;; *) uu_off=0 ;; esac
+[ "$upl_off" -eq 1 ] || [ "$uu_off" -eq 1 ] || exit 0
+PARTS=${PARTS%/}
+if [ -e "$PARTS/99draco-local" ]; then
+	exit 0   # the documented opt-out
+fi
+
+off=
+[ "$upl_off" -eq 0 ] || off="APT::Periodic::Update-Package-Lists=\"$UPL\""
+[ "$uu_off" -eq 0 ] || off="${off:+$off, }APT::Periodic::Unattended-Upgrade=\"$UU\""
+echo "$PROG: WARNING: automatic updates are OFF: $off" >&2
+echo "$PROG:   security updates and new kernels are not installed overnight." >&2
+files=$(grep -lE 'APT::Periodic::(Update-Package-Lists|Unattended-Upgrade)' "$MAIN" "$PARTS"/* 2>/dev/null || true)
+for f in $files; do
+	echo "$PROG:   set in $f: $(grep -E 'APT::Periodic::(Update-Package-Lists|Unattended-Upgrade)' "$f" | tr -s '\t ' ' ' | tr '\n' ' ')" >&2
+done
+echo "$PROG:   The last file (in name order) wins. Remove or fix the file that sets \"0\", or, to keep" >&2
+echo "$PROG:   automatic updates off on purpose, create $PARTS/99draco-local with those settings." >&2
+exit 1

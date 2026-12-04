@@ -25,7 +25,7 @@ packaging/draco-aw80-support/tests/run-tests.sh   # tests only, no root and no b
 | `/etc/systemd/system.conf.d/50-draco-watchdog.conf` | `RuntimeWatchdogSec=15s`, `RebootWatchdogSec=15s`. The sunxi watchdog cannot do more than 16 s; a larger value is rejected (EINVAL) and systemd would run without a hardware watchdog. |
 | `70-draco-wifi-powersave.rules`, `draco-boot-once.service` | WiFi power save off. One-time test boots with `draco.once`. |
 | `/etc/apt/sources.list.d/draco-aw80.sources`, `/usr/share/keyrings/draco-aw80.gpg` | The project's APT repository. |
-| `/etc/apt/apt.conf.d/20draco-auto-upgrades`, `51draco-unattended-upgrades` | Nightly unattended upgrades with an automatic reboot at 04:00 when needed (see below). |
+| `/etc/apt/apt.conf.d/98draco-auto-upgrades`, `51draco-unattended-upgrades` | Nightly unattended upgrades with an automatic reboot at 04:00 when needed (see below). |
 | `/etc/apt/apt.conf.d/02draco-keep-kernels` (generated) | `APT::NeverAutoRemove` for the known-good kernel, the previous known-good kernel, and the kernel on trial (if any). |
 | `apt-daily.timer.d/50-draco.conf`, `apt-daily-upgrade.timer.d/50-draco.conf` (in `/usr/lib/systemd/system/`) | Package lists at 01:30, upgrade at 02:30 (each + up to 30 min), local time. |
 
@@ -224,6 +224,18 @@ The box updates itself unattended (`unattended-upgrades`, a dependency):
   `bindeb-pkg` do not, so `draco-update-boot` creates it whenever it arms a kernel trial, and
   only then. The
   reboot then boots the new kernel on trial, and the safe-kernel-update logic above takes over.
+- **How the files interact:** apt reads `/etc/apt/apt.conf.d/` in name order, and the last value
+  wins. `98draco-auto-upgrades` switches on the list refresh and the unattended upgrade
+  (`APT::Periodic::Update-Package-Lists "1"`, `APT::Periodic::Unattended-Upgrade "1"`).
+  - It was named `20draco-auto-upgrades` up to 0.2.6. Upgrades rename it with `mv_conffile`, and
+    keep local changes.
+  - Being 98, it is read after Ubuntu's `20auto-upgrades` and after any `90-*` leftover. On the
+    first board, a stray `90-draco` from an older image had set both values to `"0"`.
+  - Only `99*` files come later, and `99draco-local` is the opt-out.
+- **Check:** `/usr/libexec/draco-aw80/check-apt-periodic` evaluates the effective values with
+  `apt-config shell`. It runs in the package's postinst and after every healthy boot (from
+  `draco-boot-confirm`). If either value is off and `99draco-local` does not exist, it warns
+  loudly, naming every file that sets them. It never edits a file.
 - **Turning it off** (do not edit the shipped files; add `/etc/apt/apt.conf.d/99draco-local`):
   - `APT::Periodic::Unattended-Upgrade "0";` stops automatic installs. Package lists are still
     refreshed.

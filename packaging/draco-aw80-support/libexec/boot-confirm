@@ -311,4 +311,7 @@ fi
 #    trial that had to wait (e.g. for a pending U-Boot update).
 rc=0
 run_update_boot || rc=1
+# Unattended updates switched off by some apt.conf.d file? Say so in the journal after every boot.
+CHECK_APT=${DRACO_LIBEXEC:-/usr/libexec/draco-aw80}/check-apt-periodic
+[ ! -x "$CHECK_APT" ] || "$CHECK_APT" || true
 exit $rc

@@ -36,6 +36,8 @@ if [ "$TEST" -eq 1 ]; then
 	"$SRC/tests/crash-tests.sh"
 	"$SRC/tests/adversarial-tests.sh"
 fi
+# tests/maintscript-tests.sh needs root and installs the package: run it in a container on the
+# built .deb (see the script's header).
 
 if [ -z "${DRACO_APT_KEYRING:-}" ]; then
 	for k in "$TOP/apt/draco-aw80.gpg" "$TOP/apt/draco-aw80.asc"; do

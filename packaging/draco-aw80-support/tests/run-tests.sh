@@ -634,6 +634,28 @@ else
 fi
 
 # =========================================================================
+section "effective APT config: a 9x leftover cannot switch off the nightly updates; warning otherwise"
+AC=$T/aptconf; mkdir -p "$AC/parts"; : > "$AC/apt.conf"
+printf 'Dir::Etc::Parts "%s/parts";\nDir::Etc::Main "%s/apt.conf";\n' "$AC" "$AC" > "$AC/main"
+CHK=$PKG/libexec/check-apt-periodic
+printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > "$AC/parts/20auto-upgrades"
+printf 'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\n' > "$AC/parts/90-draco"   # the field leftover
+cp "$PKG/etc/apt/apt.conf.d/98draco-auto-upgrades" "$AC/parts/"
+APT_CONFIG=$AC/main "$CHK" 2> "$T/stderr"; rc=$?
+check '[ $rc -eq 0 ] && [ ! -s "$T/stderr" ]' "98draco-auto-upgrades does not win over 90-draco: rc=$rc $(cat "$T/stderr")"
+check '[ "$(APT_CONFIG=$AC/main apt-config shell U APT::Periodic::Unattended-Upgrade | sed "s/.*=//; s/[^0-9]//g")" = 1 ]' "effective Unattended-Upgrade is not 1"
+mv "$AC/parts/98draco-auto-upgrades" "$AC/parts/20draco-auto-upgrades"   # the pre-0.2.7 name loses
+APT_CONFIG=$AC/main "$CHK" 2> "$T/stderr"; rc=$?
+check '[ $rc -eq 1 ] && grep -q "automatic updates are OFF" "$T/stderr" && grep -q "set in $AC/parts/90-draco" "$T/stderr" && grep -q "99draco-local" "$T/stderr"' "no warning naming 90-draco: rc=$rc $(cat "$T/stderr")"
+printf 'APT::Periodic::Unattended-Upgrade "0";\n' > "$AC/parts/99draco-local"   # deliberate opt-out
+APT_CONFIG=$AC/main "$CHK" 2> "$T/stderr"; rc=$?
+check '[ $rc -eq 0 ] && [ ! -s "$T/stderr" ]' "opt-out still warned: rc=$rc $(cat "$T/stderr")"
+rm -f "$AC/parts/"*; printf 'APT::Periodic::Update-Package-Lists "1";\n' > "$AC/parts/20auto-upgrades"   # Unattended-Upgrade unset = off
+APT_CONFIG=$AC/main "$CHK" 2> "$T/stderr"; rc=$?
+check '[ $rc -eq 1 ] && grep -q "Unattended-Upgrade=\"0\"" "$T/stderr"' "unset value not reported: $(cat "$T/stderr")"
+check 'grep -qx "mv_conffile /etc/apt/apt.conf.d/20draco-auto-upgrades /etc/apt/apt.conf.d/98draco-auto-upgrades 0.2.7~" "$PKG/debian/draco-aw80-support.maintscript"' "maintscript entry missing"
+
+# =========================================================================
 section "nightly schedule: lists, then upgrade, both finished before the automatic reboot"
 mins() { local t; t=$(sed -n "s/^OnCalendar=\*-\*-\* \([0-9:]*\)$/\1/p" "$1"); echo $(( 10#${t%%:*} * 60 + 10#${t##*:} )); }
 delay() { sed -n 's/^RandomizedDelaySec=\([0-9]*\)m$/\1/p' "$1"; }

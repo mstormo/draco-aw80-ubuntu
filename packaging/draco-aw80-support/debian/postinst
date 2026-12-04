@@ -22,6 +22,8 @@ if [ "$1" = configure ]; then
 			fi
 		done
 	fi
+	# Warn loudly if another apt.conf.d file switches the nightly updates off (never edits it).
+	/usr/libexec/draco-aw80/check-apt-periodic || true
 	if [ -d /run/udev ] && command -v udevadm >/dev/null; then
 		udevadm control --reload-rules || true
 	fi
