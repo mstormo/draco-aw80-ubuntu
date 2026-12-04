@@ -31,3 +31,4 @@
 0031-ARM-sunxi-cap-the-A80-s-A15-cluster-at-1608-MHz.patch
 0032-soc-sunxi-arisc-detect-a-dead-voltage-service-and-re.patch
 0033-ASoC-sun4i-spdif-make-FCTL.TXIM-follow-the-sample-wi.patch
+0034-drm-sun4i-sun6i_drc-run-the-A80-DRC-in-pass-through-.patch

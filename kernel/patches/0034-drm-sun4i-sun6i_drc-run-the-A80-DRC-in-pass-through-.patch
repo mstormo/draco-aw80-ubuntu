@@ -1,0 +1,48 @@
+From bad2b8c96cba734689b050f910c44d2634d5d444 Mon Sep 17 00:00:00 2001
+From: Marius Storm-Olsen <mstormo@gmail.com>
+Date: Fri, 4 Dec 2026 08:28:42 -0600
+Subject: [PATCH] drm/sun4i: sun6i_drc: run the A80 DRC in pass-through mode
+
+The DRC was enabled in GNECTL mode 2, its adaptive dynamic-range
+enhancement. With the luminance gain table and histogram left at their
+reset values that mode does not enhance anything, it flattens the
+picture: on a Tronsmart Draco AW80 a 16-step grey ramp shows black in
+the first step and near-white in all the others, (52,20,44) comes out
+near-white and dark colours turn pastel. Black and white text looks
+fine, which is why a console hides the problem.
+
+Each mode was set live on the board and checked against the same test
+card:
+
+  mode 0  correct ramp, black, whites and colours
+  mode 1  picture halved vertically
+  mode 2  everything above black lifted to near white
+  mode 3  no picture
+
+Use mode 0.
+---
+ drivers/gpu/drm/sun4i/sun6i_drc.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun6i_drc.c b/drivers/gpu/drm/sun4i/sun6i_drc.c
+index b6ccda260..14db92449 100644
+--- a/drivers/gpu/drm/sun4i/sun6i_drc.c
++++ b/drivers/gpu/drm/sun4i/sun6i_drc.c
+@@ -183,7 +183,13 @@ void sun6i_drc_engine_mode_set(struct device_node *engine_node,
+ 	for (i = 0; i < ARRAY_SIZE(sun6i_drc_csc_identity); i++)
+ 		writel(sun6i_drc_csc_identity[i],
+ 		       drc->regs + SUN6I_DRC_CSC + i * 4);
+-	writel(SUN6I_DRC_GNECTL_MOD(2) | SUN6I_DRC_GNECTL_EN,
++	/*
++	 * Mode 0 passes the picture through. Mode 2 is an adaptive
++	 * dynamic-range enhancement that, with the gain table and histogram
++	 * at their reset values, lifts everything above black to near white;
++	 * mode 1 halves the picture vertically and mode 3 emits nothing.
++	 */
++	writel(SUN6I_DRC_GNECTL_MOD(0) | SUN6I_DRC_GNECTL_EN,
+ 	       drc->regs + SUN6I_DRC_GNECTL);
+ 
+ 	/*
+-- 
+2.56.0
+

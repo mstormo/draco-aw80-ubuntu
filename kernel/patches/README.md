@@ -1,6 +1,6 @@
 # Draco AW80 kernel patch series
 
-These 33 patches add Allwinner A80 (sun9i) and Tronsmart Draco AW80 (Telos) support on top of
+These 34 patches add Allwinner A80 (sun9i) and Tronsmart Draco AW80 (Telos) support on top of
 Ubuntu's resolute kernel. `kernel/build.sh` applies them with `git am` in the order of `series`.
 
 ## Origin and credit
@@ -9,6 +9,8 @@ The patches were written by Tiago Águeda and come from
 [github.com/tiagoagueda/a80](https://github.com/tiagoagueda/a80), where they target a newer
 mainline kernel (about 7.2). They are GPL-2.0 Linux kernel patches. Each file keeps its original
 `From:` (author), `Date:`, `Subject:` and any `Signed-off-by:` lines.
+
+`0034` is this project's own: it switches the DRC to pass-through mode (see the table).
 
 The order was rebuilt from that project's per-topic exports. The series was then rebased onto
 `Ubuntu-7.0.0-44.44` (Linux 7.0.14), which is the base recorded in `0001` (`base-commit:`).
@@ -57,6 +59,7 @@ Four patches needed small context changes for 7.0. Each of them says so in a
 | 0031 | ARM: sunxi: cap the A80's A15 cluster at 1608 MHz |
 | 0032 | soc: sunxi: arisc: detect a dead voltage service and restart the firmware |
 | 0033 | ASoC: sun4i-spdif: make FCTL.TXIM follow the sample width |
+| 0034 | drm/sun4i: sun6i_drc: run the A80 DRC in pass-through mode (GNECTL mode 2 washed out every non-black colour; tested live on the board) |
 
 ## Notes
 
