@@ -38,9 +38,23 @@ kernel (`ConditionKernelVersion=7.0.14-46-draco2`, `ExecStart=/bin/false`):
 18 minutes from the first trial boot to recovery, unattended. Removing the draco2 package
 afterwards ran the removal hooks cleanly (DTB removed, failed mark dropped, menus unchanged).
 
+## 2026-12-05 — nightly unattended kernel update
+
+The first fully automatic run, with no one logged in. CI had published `7.0.14-46-draco2`
+(adds patch 0034, DRC pass-through) the evening before.
+
+1. 02:40 UTC, `apt-daily-upgrade`: unattended-upgrades upgraded `draco-aw80-support` 0.2.6 → 0.2.7
+   and `linux-image-draco` to draco2 (installing `linux-image-7.0.14-46-draco2`); the hook armed
+   the trial.
+2. 04:00 UTC: automatic reboot (reboot required, inside the reboot window); the hardware watchdog
+   stayed armed through shutdown.
+3. 04:01 UTC: draco2 booted with WiFi, `draco-boot-confirm` found it healthy → draco2 known-good,
+   draco1 previous known-good, counter cleared, no failed units, `/run/reboot-required` gone.
+4. The DRC came up in pass-through mode (`GNECTL=0x001`): correct colours after a cold kernel
+   boot, without the live register poke.
+
 ## Not yet exercised on hardware
 
 - A kernel that panics or hangs before userspace (panic → `panic=10` reboot is expected to count
   like the boots above; a silent hang is not recovered, see [updating.md](updating.md)).
-- The nightly unattended run and the 04:00 automatic reboot (timers verified: 01:30/02:30 local).
 - Boot from eMMC.
